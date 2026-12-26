@@ -43,13 +43,13 @@ web_bot_auth {
 | Setting | What it sets | Default |
 |---|---|---|
 | `allowed_hosts` | the only hosts that key directories are downloaded from, at any URL on them | any host |
-| `fetch_timeout` | how long one key directory download may take | `5s` |
+| `fetch_timeout` | how long one key directory download may take, and how long a request waits for the lookup of its key directory to start | `5s` |
 | `max_directory_size` | the largest key directory accepted, after decompression | `64KiB`; Aegis also accepts at most 32 keys |
 | `ttl` | how long a downloaded key directory stays fresh when its response sets no cache lifetime | `1h`; a response with `no-store` or `no-cache` stays fresh for `min_ttl` |
 | `min_ttl`, `max_ttl` | the shortest and longest time a downloaded key directory stays fresh, whatever its response or `ttl` says | `1m`, `24h` |
 | `negative_ttl` | the base of the wait after a failed download before the next one | `30s`: the first failure waits 15s to 30s, each further failure doubles the wait, a `Retry-After` raises it, and it never exceeds 5m |
 | `max_cache_entries` | the most key directories cached at once, counting those whose download failed | `10000` |
-| `max_concurrent_fetches` | the most key directory downloads in flight at once, across all agents, and the most lookups at once of agents whose key directory has not been downloaded | `64` |
+| `max_concurrent_fetches` | the most key directory downloads in flight at once, across all agents; one host name, whatever the port, gets at most a quarter of them, rounded down, and at least one | `64`, so `16` per host name |
 | `max_validity` | the longest time from `created` to `expires` accepted in a signature | `24h` |
 | `clock_skew` | the tolerance applied to `created` and `expires` | `1m` |
 | `max_signatures` | the most signatures one request may carry; a request with more gets `invalid` | `4` |
@@ -68,18 +68,31 @@ not know or names twice. In JSON config, the settings are fields of the
 module's own settings: `"nonce_store": {"store": "<name>", ...}`.
 
 A stale key directory is downloaded again when a signed request names it.
-While those downloads fail, Aegis keeps using the stale directory, so
-`max_ttl` does not limit how long a key keeps verifying.
+While those downloads fail or cannot start, Aegis keeps using the stale
+directory, so `max_ttl` does not limit how long a key keeps verifying.
 
-Aegis remembers up to `max_cache_entries` agents whose key directory has been
-downloaded, and requests that name one of them go straight to the cache. A
-signed request that names any other agent, such as a new one or one whose
-downloads have only failed, waits while `max_concurrent_fetches` lookups of
-such agents are running, and requests that name the same agent share one
-lookup. A request stops waiting when its client disconnects, and a lookup that
-no request waits for any more is dropped before it starts, so these requests
-queue no downloads for clients that are gone. A started lookup counts until
+Aegis remembers up to `max_cache_entries` agents, and a signed request that
+names one whose key directory is fresh, or one that waits after a failed
+download, is answered from the cache. A request that needs a download, such as
+one that names a new agent or one whose key directory is stale, waits while
+`max_concurrent_fetches` lookups are running, or while the lookups on the same
+host name use up its quarter of that number. Requests that name the same agent
+share one lookup.
+
+In each `web_bot_auth` that checks it, a request waits at most `fetch_timeout`
+for its lookup to start. When that time runs out, a request from an agent with a
+stale key directory is checked against that directory, and one from an agent
+without a cached key directory, such as a new agent, gets `unverified` with
+reason `discovery_failed`. Once the lookup has started, the request waits for
+its result, which takes at most `fetch_timeout` for each download. A request
+also stops waiting when its client disconnects, and a lookup that no request
+waits for any more is dropped before it starts. A started lookup counts until
 it is answered, also once no request waits for it.
+
+With a `max_concurrent_fetches` of 2 or more, the quarter per host name keeps
+one slow host from holding up the lookups on other hosts. Lookups on many hosts
+can still fill all of `max_concurrent_fetches`, and other requests that need a
+download then wait as described above.
 
 All `web_bot_auth` directives with the same key discovery settings, in any
 site, share one cache of downloaded key directories. Those settings are
@@ -112,9 +125,9 @@ origin itself, and its well-known URL is downloaded once for each query such a
 value carries. One host can therefore receive as many downloads as distinct
 URLs are named on it. In all, at most `max_concurrent_fetches` downloads run
 at once and at most `max_cache_entries` values are cached; when the cache is
-full, each new value pushes out another, preferring one that is stale and not
-waiting after a failure. `allowed_hosts` is the setting that limits which
-hosts Aegis contacts.
+full, each new value pushes out another, preferring one whose downloads have
+only failed, then one that is stale and not waiting after a failure.
+`allowed_hosts` is the setting that limits which hosts Aegis contacts.
 
 `allowed_hosts` limits discovery to the listed hosts. A correctly signed
 request from an agent on any other host gets `unverified` with reason
@@ -122,7 +135,9 @@ request from an agent on any other host gets `unverified` with reason
 key directory at any URL counts, because an agent may name any URL as its key
 directory, also a path where the host's users publish files: `allowed_hosts
 chatgpt.com` admits more than ChatGPT's agent. To pin an agent, match its full
-`{web_bot_auth.agent}` in routes. Write each host of the agent's
+`{web_bot_auth.agent}` in routes. That value has no query, so key directories
+on one host and path that differ only in the query have the same value, and a
+match admits all of them. Write each host of the agent's
 `Signature-Agent` value in lowercase, with the port only when it is not 443.
 
 ```caddyfile

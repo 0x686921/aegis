@@ -1,7 +1,9 @@
 package aegis
 
 import (
+	"bufio"
 	"cmp"
+	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -357,6 +359,37 @@ func TestSignatureAgentForms(t *testing.T) {
 
 			if got := s.send(t, r); got != tc.want {
 				t.Errorf("response = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSignatureAgentLengthLimit(t *testing.T) {
+	s := serve(t, `
+	web_bot_auth
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+
+	for _, tc := range []struct {
+		length   int
+		want     string
+		requests int64
+	}{
+		{2048, "verified ", 1},
+		{2049, "invalid malformed", 0},
+	} {
+		t.Run(strconv.Itoa(tc.length), func(t *testing.T) {
+			// signComponents names the directory in Signature-Agent as it is
+			// when it does not end in the well-known path. The server of the
+			// key directory ignores the query.
+			agent := newAgent(t)
+			agent.directory += "?"
+			agent.directory += strings.Repeat("a", tc.length-len(agent.directory))
+
+			if got := s.send(t, signComponents(t, agent, get(t, s.url), "@authority")); got != tc.want {
+				t.Errorf("response = %q, want %q", got, tc.want)
+			}
+			if got := agent.requests.Load(); got != tc.requests {
+				t.Errorf("key directory requests = %d, want %d", got, tc.requests)
 			}
 		})
 	}
@@ -982,18 +1015,24 @@ func TestMaxNonces(t *testing.T) {
 
 func TestIdentityHeader(t *testing.T) {
 	agent, other := newAgent(t), newAgent(t)
+	// PHP reads the second name as the same header, and some CGI upstreams the
+	// last two as well. Caddy v2.11.4 passes all of them upstream.
+	names := []string{"Web-Bot-Auth-Agent", "Web.Bot.Auth.Agent", "Web~Bot~Auth~Agent", "Web!Bot!Auth!Agent"}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, "%q", slices.Concat(r.Header.Values("Web-Bot-Auth-Agent"), r.Header.Values("Web.Bot.Auth.Agent")))
+		var values []string
+		for _, name := range names {
+			values = append(values, r.Header.Values(name)...)
+		}
+		_, _ = fmt.Fprintf(w, "%q", values)
 	}))
 	t.Cleanup(upstream.Close)
 	addr := upstream.Listener.Addr().String()
 
 	// The values of the header that the upstream receives from each kind of
-	// request. Every request also carries two copies of the header from the
-	// client, which claim to be the other agent: one as Web-Bot-Auth-Agent,
-	// and one as Web.Bot.Auth.Agent, which PHP reads as the same header and
-	// which Caddy v2.11.4 passes upstream.
-	verified, claimed, none := fmt.Sprintf("[%q]", agent.directory), fmt.Sprintf("[%q %q]", other.directory, other.directory), "[]"
+	// request. Every request also carries a copy of the header from the client
+	// under each of the names, which claims to be the other agent.
+	verified, none := fmt.Sprintf("[%q]", agent.directory), "[]"
+	claimed := fmt.Sprintf("%q", slices.Repeat([]string{other.directory}, len(names)))
 	for _, tc := range []struct {
 		name, directives                        string
 		verified, invalid, unverified, unsigned string
@@ -1030,8 +1069,9 @@ func TestIdentityHeader(t *testing.T) {
 				{"unsigned", get(t, s.url), tc.unsigned},
 			} {
 				t.Run(req.name, func(t *testing.T) {
-					req.r.Header.Set("Web-Bot-Auth-Agent", other.directory)
-					req.r.Header.Set("Web.Bot.Auth.Agent", other.directory)
+					for _, name := range names {
+						req.r.Header.Set(name, other.directory)
+					}
 					if got := s.send(t, req.r); got != req.want {
 						t.Errorf("upstream received %s, want %s", got, req.want)
 					}
@@ -1039,6 +1079,164 @@ func TestIdentityHeader(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIdentityHeaderNamedInConnection checks that the identity header reaches
+// the upstream also when the request's Connection header names it. Caddy's
+// reverse_proxy removes each header that Connection names.
+func TestIdentityHeaderNamedInConnection(t *testing.T) {
+	agent := newAgent(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s %q", r.Header.Get("X-Outcome"), r.Header.Values("Web-Bot-Auth-Agent"))
+	}))
+	t.Cleanup(upstream.Close)
+	s := serve(t, `
+	web_bot_auth {
+		identity_header Web-Bot-Auth-Agent
+	}
+	reverse_proxy `+upstream.Listener.Addr().String()+` {
+		header_up X-Outcome {web_bot_auth.outcome}
+	}`)
+
+	covered := get(t, s.url)
+	covered.Header.Set("Connection", "close, Web-Bot-Auth-Agent")
+	for _, tc := range []struct {
+		name       string
+		r          *http.Request
+		connection []string
+	}{
+		{"only option", sign(t, agent, get(t, s.url)), []string{"Web-Bot-Auth-Agent"}},
+		{"in lowercase after another option", sign(t, agent, get(t, s.url)), []string{"close, web-bot-auth-agent"}},
+		{"on a second line", sign(t, agent, get(t, s.url)), []string{"close", "Web-Bot-Auth-Agent"}},
+		{"covered by the signature", signComponents(t, agent, covered, "@authority", "connection"), covered.Header["Connection"]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.r.Header["Connection"] = tc.connection
+			if got, want := s.send(t, tc.r), fmt.Sprintf("verified [%q]", agent.directory); got != want {
+				t.Errorf("upstream received %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestNextHandlerSeesOtherConnectionOptions(t *testing.T) {
+	agent := newAgent(t)
+	s := serve(t, `
+	web_bot_auth {
+		identity_header Web-Bot-Auth-Agent
+	}
+	templates
+	respond `+"`"+`{{printf "%q" .Req.Header.Connection}}`+"`")
+
+	// Every request has a close option, because the test client adds a line with
+	// one to a request that has none.
+	for _, tc := range []struct {
+		name             string
+		r                *http.Request
+		connection, want []string
+	}{
+		{"between other options", sign(t, agent, get(t, s.url)), []string{"close, Web-Bot-Auth-Agent, X-Other"}, []string{"close, X-Other"}},
+		{"before another option", sign(t, agent, get(t, s.url)), []string{"web-bot-auth-agent , close"}, []string{"close"}},
+		{"on a line of its own", sign(t, agent, get(t, s.url)), []string{"X-Other ,close", "Web-Bot-Auth-Agent", "X-Third"}, []string{"X-Other ,close", "X-Third"}},
+		{"not named", sign(t, agent, get(t, s.url)), []string{"close ,, X-Web-Bot-Auth-Agent"}, []string{"close ,, X-Web-Bot-Auth-Agent"}},
+		{"unsigned request", get(t, s.url), []string{"close, Web-Bot-Auth-Agent"}, []string{"close, Web-Bot-Auth-Agent"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.r.Header["Connection"] = tc.connection
+			if got, want := s.send(t, tc.r), fmt.Sprintf("%q", tc.want); got != want {
+				t.Errorf("next handler saw Connection %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestRemoveConnectionOption(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		connection, want []string
+	}{
+		{"only option", []string{"Web-Bot-Auth-Agent"}, nil},
+		{"first option", []string{"web-bot-auth-agent, close, X-Other"}, []string{"close, X-Other"}},
+		{"middle option", []string{"close, Web-Bot-Auth-Agent, X-Other"}, []string{"close, X-Other"}},
+		{"last option", []string{"close, X-Other, Web-Bot-Auth-Agent"}, []string{"close, X-Other"}},
+		{"twice in one line", []string{"Web-Bot-Auth-Agent, close, web-bot-auth-agent"}, []string{"close"}},
+		{"only option, twice", []string{"Web-Bot-Auth-Agent, web-bot-auth-agent"}, nil},
+		{"several lines", []string{"X-Other ,close", "Web-Bot-Auth-Agent", "X-Third, Web-Bot-Auth-Agent"}, []string{"X-Other ,close", "X-Third"}},
+		{"several lines with no other option", []string{"Web-Bot-Auth-Agent", "web-bot-auth-agent"}, nil},
+		{"no match", []string{"close ,, X-Web-Bot-Auth-Agent", ""}, []string{"close ,, X-Web-Bot-Auth-Agent", ""}},
+		{"no Connection header", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, want := http.Header{"X-Other": {"1"}}, http.Header{"X-Other": {"1"}}
+			if tc.connection != nil {
+				got["Connection"] = tc.connection
+			}
+			if tc.want != nil {
+				want["Connection"] = tc.want
+			}
+			removeConnectionOption(got, "Web-Bot-Auth-Agent")
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("header = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestIdentityHeaderInErrorRoutes checks the config that the docs describe for
+// a handle_errors block that proxies to the app.
+func TestIdentityHeaderInErrorRoutes(t *testing.T) {
+	agent := newAgent(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s %q", r.Header.Get("X-Error"), r.Header.Values("Web-Bot-Auth-Agent"))
+	}))
+	t.Cleanup(upstream.Close)
+	addr := upstream.Listener.Addr().String()
+	s := serve(t, `
+	web_bot_auth {
+		identity_header Web-Bot-Auth-Agent
+	}
+	error /unavailable 503
+	reverse_proxy `+addr+`
+	handle_errors {
+		web_bot_auth {
+			identity_header Web-Bot-Auth-Agent
+		}
+		reverse_proxy `+addr+` {
+			header_up X-Error {err.status_code}
+		}
+	}`)
+
+	t.Run("request that Caddy refuses itself", func(t *testing.T) {
+		// Go's client always sends a Host, so the request is written by hand.
+		_, pool := localTLS()
+		conn, err := tls.Dial("tcp", strings.TrimPrefix(s.url, "https://"), &tls.Config{RootCAs: pool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost:\r\nWeb-Bot-Auth-Agent: client\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(body), "400 []"; got != want {
+			t.Errorf("upstream received %s, want %s", got, want)
+		}
+	})
+
+	t.Run("verified request that fails later", func(t *testing.T) {
+		got := s.send(t, sign(t, agent, get(t, s.url+"/unavailable")))
+		if want := fmt.Sprintf("503 [%q]", agent.directory); got != want {
+			t.Errorf("upstream received %s, want %s", got, want)
+		}
+	})
 }
 
 // TestIdentityHeaderThroughFastCGI checks the identity header that a FastCGI
@@ -1565,6 +1763,442 @@ func TestReplacedKeyStopsVerifyingWhileDownloadSlotIsBusy(t *testing.T) {
 	release()
 	if got := <-answered; got != "unverified key_unknown" {
 		t.Errorf("response with the replaced key = %q, want %q", got, "unverified key_unknown")
+	}
+}
+
+func TestNewAgentWhileDownloadSlotStaysBusy(t *testing.T) {
+	agent := newAgent(t)
+	s := serve(t, `
+	web_bot_auth {
+		max_concurrent_fetches 1
+		fetch_timeout 500ms
+	}
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+	fillDownloadSlots(t, siteResolver(t))
+
+	start := time.Now()
+	select {
+	case got := <-sendInBackground(sign(t, agent, get(t, s.url))):
+		if got != "unverified discovery_failed" {
+			t.Errorf("response = %q, want %q", got, "unverified discovery_failed")
+		}
+		if waited := time.Since(start); waited < 500*time.Millisecond {
+			t.Errorf("the request waited %s for the slot, want at least 500ms", waited)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request still waits for the slot after 5s")
+	}
+	if n := agent.requests.Load(); n != 0 {
+		t.Errorf("the agent's key directory server got %d requests, want 0", n)
+	}
+}
+
+func TestUnreadBodyOfAbandonedRequestLeavesNoDownload(t *testing.T) {
+	abandoned, next := newAgent(t), newAgent(t)
+	s := serve(t, `
+	web_bot_auth {
+		max_concurrent_fetches 1
+		fetch_timeout 1s
+	}
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+	release := fillDownloadSlots(t, siteResolver(t))
+
+	// The client disconnects before it has sent the body.
+	_, pool := localTLS()
+	conn, err := tls.Dial("tcp", strings.TrimPrefix(s.url, "https://"), &tls.Config{RootCAs: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := sign(t, abandoned, get(t, s.url))
+	var head strings.Builder
+	fmt.Fprintf(&head, "POST / HTTP/1.1\r\nHost: %s\r\nContent-Length: 1\r\n", r.URL.Host)
+	if err := r.Header.Write(&head); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, head.String()+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	// web_bot_auth logs the request once the request stops waiting.
+	waitFor(t, "web_bot_auth to log the abandoned request", func() bool {
+		return strings.Contains(s.logs(t), `"reason":"discovery_failed"`)
+	})
+
+	release()
+	if got := s.send(t, sign(t, next, get(t, s.url))); got != "verified " {
+		t.Errorf("response once the slot is free = %q, want %q", got, "verified ")
+	}
+	if n := abandoned.requests.Load(); n != 0 {
+		t.Errorf("the abandoned agent's key directory server got %d requests, want 0", n)
+	}
+}
+
+func TestStaleKeyDirectoryWhileDownloadSlotStaysBusy(t *testing.T) {
+	agent := newAgent(t)
+	s := serve(t, `
+	web_bot_auth {
+		max_concurrent_fetches 1
+		fetch_timeout 1s
+		min_ttl 500ms
+		max_ttl 500ms
+	}
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+	if got := s.send(t, sign(t, agent, get(t, s.url))); got != "verified " {
+		t.Fatalf("response = %q, want %q", got, "verified ")
+	}
+	time.Sleep(600 * time.Millisecond)
+	fillDownloadSlots(t, siteResolver(t))
+
+	start := time.Now()
+	select {
+	case got := <-sendInBackground(sign(t, agent, get(t, s.url))):
+		if got != "verified " {
+			t.Errorf("response = %q, want %q", got, "verified ")
+		}
+		if waited := time.Since(start); waited < time.Second {
+			t.Errorf("the request waited %s for the slot, want at least 1s", waited)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request still waits for the slot after 5s")
+	}
+	if n := agent.requests.Load(); n != 1 {
+		t.Errorf("the agent's key directory server got %d requests, want 1", n)
+	}
+}
+
+func TestDownloadSlotsPerHost(t *testing.T) {
+	for _, tc := range []struct {
+		slots int
+		share int64 // the slots that one host gets
+	}{
+		{0, 16}, // the default of 64 slots
+		{1, 1},
+		{2, 1},
+		{3, 1},
+		{4, 1},
+		{7, 1},
+		{8, 2},
+	} {
+		t.Run(strconv.Itoa(tc.slots), func(t *testing.T) {
+			// The slow host has two ports, and it answers once release is called.
+			var running, most atomic.Int64
+			unblock := make(chan struct{})
+			release := sync.OnceFunc(func() { close(unblock) })
+			slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := running.Add(1)
+				defer running.Add(-1)
+				for seen := most.Load(); n > seen && !most.CompareAndSwap(seen, n); {
+					seen = most.Load()
+				}
+				<-unblock
+				// Downloads that run at once stay visible to each other.
+				time.Sleep(5 * time.Millisecond)
+				serveEmptyDirectory(w, r)
+			})
+			slowServers := []*httptest.Server{httptest.NewTLSServer(slow), httptest.NewTLSServer(slow)}
+			other := httptest.NewTLSServer(http.HandlerFunc(serveEmptyDirectory))
+			for _, srv := range append(slowServers, other) {
+				t.Cleanup(srv.Close)
+			}
+			t.Cleanup(release)
+
+			r := newTestResolver(t, wba.FetcherOptions{MaxConcurrentFetches: tc.slots, Timeout: time.Minute})
+			const lookups = 20
+			answers := make([]<-chan error, lookups)
+			for i := range answers {
+				answers[i] = resolveInBackground(t.Context(), r, lookupOf(t, fmt.Sprintf("%s/%d", slowServers[i%2].URL, i)))
+			}
+			waitFor(t, "the slow host to fill its share", func() bool { return running.Load() >= tc.share })
+			// Any download beyond the share would start in this time.
+			time.Sleep(100 * time.Millisecond)
+			if n := running.Load(); n != tc.share {
+				t.Errorf("%d downloads of the slow host run at once, want %d", n, tc.share)
+			}
+
+			if tc.share < int64(cap(r.slots)) {
+				where := lookupOf(t, strings.Replace(other.URL, "127.0.0.1", "localhost", 1)+"/keys")
+				select {
+				case err := <-resolveInBackground(t.Context(), r, where):
+					if err != nil {
+						t.Errorf("lookup on another host: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("a lookup on another host waits for the slow host")
+				}
+			}
+
+			release()
+			for i, answer := range answers {
+				if err := <-answer; err != nil {
+					t.Errorf("lookup %d on the slow host: %v", i, err)
+				}
+			}
+			if n := most.Load(); n != tc.share {
+				t.Errorf("at most %d downloads of the slow host ran at once, want %d", n, tc.share)
+			}
+			waitUntilIdle(t, r)
+		})
+	}
+}
+
+func TestAbandonedLookupsLeaveNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		leave   bool // whether the clients disconnect
+	}{
+		{"the clients disconnect", time.Minute, true},
+		{"the wait runs out", time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				serveEmptyDirectory(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			r := newTestResolver(t, wba.FetcherOptions{MaxConcurrentFetches: 4, Timeout: tc.timeout})
+			release := fillDownloadSlots(t, r)
+
+			// The host's share is one slot, so one of these lookups waits for a
+			// slot and the other one for the share.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := resolveInBackground(ctx, r, lookupOf(t, srv.URL+"/1"))
+			second := resolveInBackground(ctx, r, lookupOf(t, srv.URL+"/2"))
+			if tc.leave {
+				waitFor(t, "both lookups", func() bool {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					return len(r.lookups) == 2
+				})
+				cancel()
+			}
+			for _, answer := range []<-chan error{first, second} {
+				select {
+				case err := <-answer:
+					if !errors.Is(err, wba.ErrFetchFailed) {
+						t.Errorf("error = %v, want %v", err, wba.ErrFetchFailed)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("a lookup still waits after 5s")
+				}
+			}
+
+			release()
+			waitUntilIdle(t, r)
+			if n := requests.Load(); n != 0 {
+				t.Errorf("the abandoned lookups sent %d requests, want 0", n)
+			}
+			if err := <-resolveInBackground(t.Context(), r, lookupOf(t, srv.URL+"/1")); err != nil {
+				t.Errorf("a new lookup of the same key directory: %v", err)
+			}
+			waitUntilIdle(t, r)
+		})
+	}
+}
+
+func TestLookupKeepsItsPlaceForLaterRequests(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		serveEmptyDirectory(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	r := newTestResolver(t, wba.FetcherOptions{MaxConcurrentFetches: 1, Timeout: 2 * time.Second})
+	release := fillDownloadSlots(t, r)
+
+	shared, other := lookupOf(t, srv.URL+"/shared"), lookupOf(t, srv.URL+"/other")
+	first := resolveInBackground(t.Context(), r, shared)
+	time.Sleep(time.Second)
+	answers := []<-chan error{resolveInBackground(t.Context(), r, other), resolveInBackground(t.Context(), r, shared)}
+
+	select {
+	case err := <-first:
+		if !errors.Is(err, wba.ErrFetchFailed) {
+			t.Errorf("error of the first request = %v, want %v", err, wba.ErrFetchFailed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first request still waits after 5s")
+	}
+	release()
+	for _, answer := range answers {
+		if err := <-answer; err != nil {
+			t.Errorf("a later request: %v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"/shared", "/other"}; !slices.Equal(paths, want) {
+		t.Errorf("downloads = %q, want %q", paths, want)
+	}
+}
+
+func TestStartedLookupOutlastsTheWait(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1200 * time.Millisecond)
+		serveEmptyDirectory(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	r := newTestResolver(t, wba.FetcherOptions{MaxConcurrentFetches: 1, Timeout: 2 * time.Second})
+	release := fillDownloadSlots(t, r)
+
+	start := time.Now()
+	answer := resolveInBackground(t.Context(), r, lookupOf(t, srv.URL+"/keys"))
+	time.Sleep(1200 * time.Millisecond)
+	release()
+	if err := <-answer; err != nil {
+		t.Errorf("error = %v, want none", err)
+	}
+	if took := time.Since(start); took < 2*time.Second {
+		t.Errorf("the lookup took %s, which does not outlast the wait of 2s", took)
+	}
+}
+
+func TestKeyResolverDefaults(t *testing.T) {
+	for _, unset := range []int{0, -1} {
+		r := newKeyResolver(wba.FetcherOptions{MaxConcurrentFetches: unset, Timeout: time.Duration(unset)})
+		if n := cap(r.slots); n != wba.DefaultMaxConcurrentFetches {
+			t.Errorf("slots with MaxConcurrentFetches %d = %d, want %d", unset, n, wba.DefaultMaxConcurrentFetches)
+		}
+		if r.timeout != wba.DefaultFetchTimeout {
+			t.Errorf("wait with Timeout %d = %s, want %s", unset, r.timeout, wba.DefaultFetchTimeout)
+		}
+	}
+}
+
+func TestAnswersWithoutDownloadSlot(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/failing" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		serveEmptyDirectory(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	r := newTestResolver(t, wba.FetcherOptions{
+		AllowedHosts: []string{srv.Listener.Addr().String()},
+		Timeout:      time.Minute,
+	})
+	fresh, failing := lookupOf(t, srv.URL+"/fresh"), lookupOf(t, srv.URL+"/failing")
+	for _, where := range []wba.Lookup{fresh, failing} {
+		<-resolveInBackground(t.Context(), r, where)
+	}
+	fillDownloadSlots(t, r)
+
+	for _, tc := range []struct {
+		name  string
+		where wba.Lookup
+		want  error
+	}{
+		{"fresh key directory", fresh, nil},
+		{"waiting after a failure", failing, wba.ErrFetchFailed},
+		{"host not in allowed_hosts", lookupOf(t, "https://example.com/keys"), wba.ErrFetchRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			select {
+			case err := <-resolveInBackground(t.Context(), r, tc.where):
+				if !errors.Is(err, tc.want) {
+					t.Errorf("error = %v, want %v", err, tc.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("the lookup waits for a slot")
+			}
+		})
+	}
+}
+
+// siteResolver returns the key resolver of the running site, which must be the
+// only one loaded.
+func siteResolver(t *testing.T) *keyResolver {
+	t.Helper()
+	var loaded []*keyResolver
+	fetchers.Range(func(_, value any) bool {
+		loaded = append(loaded, value.(*keyResolver))
+		return true
+	})
+	if len(loaded) != 1 {
+		t.Fatalf("%d key resolvers are loaded, want 1", len(loaded))
+	}
+	return loaded[0]
+}
+
+// fillDownloadSlots takes every slot of r until release is called or the test
+// ends. Unlike a download, which fetch_timeout ends, it can hold them for any
+// time.
+func fillDownloadSlots(t *testing.T, r *keyResolver) (release func()) {
+	t.Helper()
+	for range cap(r.slots) {
+		r.slots <- struct{}{}
+	}
+	release = sync.OnceFunc(func() {
+		for range cap(r.slots) {
+			<-r.slots
+		}
+	})
+	t.Cleanup(release)
+	return release
+}
+
+// newTestResolver returns a key resolver with opts that also reaches the local
+// key directory servers. It checks their certificate for a name of its own, so
+// a URL can name them as localhost, which the certificate does not cover.
+func newTestResolver(t *testing.T, opts wba.FetcherOptions) *keyResolver {
+	t.Helper()
+	_, pool := localTLS()
+	opts.AllowPrivateAddresses = true
+	opts.TLSConfig = &tls.Config{RootCAs: pool, ServerName: "example.com"}
+	return newKeyResolver(opts)
+}
+
+func lookupOf(t *testing.T, rawURL string) wba.Lookup {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wba.Lookup{URLs: []*url.URL{u}}
+}
+
+// resolveInBackground runs the lookup from another goroutine and returns a
+// channel that receives its error.
+func resolveInBackground(ctx context.Context, r *keyResolver, where wba.Lookup) <-chan error {
+	answered := make(chan error, 1)
+	go func() {
+		_, _, err := r.Resolve(ctx, where)
+		answered <- err
+	}()
+	return answered
+}
+
+// serveEmptyDirectory answers with a JWK Set without keys, which is a valid key
+// directory at any path but the well-known one.
+func serveEmptyDirectory(w http.ResponseWriter, _ *http.Request) {
+	_, _ = io.WriteString(w, `{"keys":[]}`)
+}
+
+// waitUntilIdle waits until no lookup and no host of r is left and every slot
+// is free.
+func waitUntilIdle(t *testing.T, r *keyResolver) {
+	t.Helper()
+	waitFor(t, "every lookup to end", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.lookups) == 0 && len(r.hosts) == 0 && len(r.slots) == 0
+	})
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 10s for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

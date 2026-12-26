@@ -5,10 +5,13 @@ package aegis
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strings"
@@ -67,9 +70,9 @@ type Handler struct {
 
 	// The request header that tells upstreams which agent sent a verified
 	// request, set to the agent's key directory URL. Any copy a client sends,
-	// also one whose name differs only in case, '-', '_' or '.', which CGI
-	// upstreams read as the same header, is removed from every request,
-	// whatever the outcome. When unset, no header is removed or set.
+	// also one whose name differs only in case or in which punctuation it has,
+	// which CGI upstreams can read as the same header, is removed from every
+	// request, whatever the outcome. When unset, no header is removed or set.
 	IdentityHeader string `json:"identity_header,omitempty"`
 
 	// The only hosts whose agents' key directories are downloaded, each as
@@ -77,7 +80,8 @@ type Handler struct {
 	// unverified.
 	AllowedHosts []string `json:"allowed_hosts,omitempty"`
 
-	// How long one key directory download may take.
+	// How long one key directory download may take, and how long a request
+	// waits for the lookup of its key directory to start.
 	FetchTimeout *caddy.Duration `json:"fetch_timeout,omitempty"`
 
 	// The largest key directory accepted, in bytes after decompression.
@@ -100,9 +104,9 @@ type Handler struct {
 	// failed.
 	MaxCacheEntries *int `json:"max_cache_entries,omitempty"`
 
-	// The most key directory downloads in flight at once, across all agents,
-	// and the most lookups at once of agents whose key directory has not
-	// been downloaded.
+	// The most key directory downloads in flight at once, across all agents.
+	// One host name, whatever the port, gets at most a quarter of them,
+	// rounded down, and at least one.
 	MaxConcurrentFetches *int `json:"max_concurrent_fetches,omitempty"`
 
 	// The longest time from created to expires accepted in a signature.
@@ -230,36 +234,45 @@ func (h *Handler) Cleanup() error {
 	return nil
 }
 
-// keyResolver looks up key directories with wba's fetcher and limits
-// the lookups that can start a download. That fetcher downloads in a
-// goroutine that outlives the request and waits, with no time limit, for one
-// of max_concurrent_fetches download slots, so without the limit every
-// request that named a new agent while all slots were busy would leave such
-// a goroutine behind, also after its client disconnected.
+// keyResolver looks up key directories with wba's fetcher and limits the
+// downloads. That fetcher downloads in a goroutine that outlives the request
+// and waits, with no time limit, for one of max_concurrent_fetches download
+// slots, so without the limit every request that needed a download while all
+// slots were busy would leave such a goroutine behind, also after its client
+// disconnected.
 //
-// A lookup of an agent whose key directory the fetcher has returned goes
-// straight to the fetcher, as before. Any other lookup waits for one of
-// max_concurrent_fetches slots of its own, but only while a request waits
-// for it, and keeps the slot until the fetcher answers it, so at most that
-// many of these lookups are in the fetcher at once. The slot covers every
-// download of the lookup, also the second one when an agent's well-known
-// key directory is absent.
+// A request whose answer the fetcher has cached gets it at once. Any other
+// lookup, also one of an agent whose cached key directory is stale, waits for
+// one of max_concurrent_fetches slots of its own, but only while a request
+// waits for it, and keeps the slot until the fetcher answers it, so at most
+// that many lookups are in the fetcher at once. The slot covers every download
+// of the lookup, also the second one when an agent's well-known key directory
+// is absent.
+//
+// A lookup takes one of hostShare places of its host name before it waits for
+// a slot, so one slow host cannot hold every slot when there are several, and
+// the lookups that wait for a busy host hold none.
+//
+// A request waits at most timeout for its lookup to start. Then it gets the
+// stale key directory when the fetcher has one. net/http does not cancel an
+// HTTP/1.1 request whose client disconnects before its body is read, so this
+// also ends the wait of such a request.
 type keyResolver struct {
-	fetcher *wba.Fetcher
-	slots   chan struct{}
+	fetcher   *wba.Fetcher
+	slots     chan struct{}
+	hostShare int
+	timeout   time.Duration
 
 	mu sync.Mutex
-	// The keys of the lookups whose key directory the fetcher has returned,
-	// at most maxKnown of them. The fetcher keeps a directory until it evicts
-	// it to make room, also while downloads of it fail.
-	known    map[string]bool
-	maxKnown int
-	// The other lookups, by key.
+	// The lookups that have not ended, by key.
 	lookups map[string]*lookup
+	// The hosts of these lookups and of ended ones whose run has not returned,
+	// by name without the port.
+	hosts map[string]*lookupHost
 }
 
-// lookup is one lookup of a key directory that the fetcher has not returned,
-// shared by the requests that wait for it.
+// lookup is one lookup of a key directory that needs a download, shared by the
+// requests that wait for it.
 type lookup struct {
 	waiters   int           // the requests that wait for it
 	started   bool          // whether it has a slot and is in the fetcher
@@ -270,67 +283,118 @@ type lookup struct {
 	err       error
 }
 
+// lookupHost is a host name that lookups download from.
+type lookupHost struct {
+	lookups int           // the lookups that use it
+	slots   chan struct{} // its share of the resolver's slots
+}
+
 func newKeyResolver(opts wba.FetcherOptions) *keyResolver {
 	// Provision runs before Validate rejects a negative limit, which, like
 	// zero, wba replaces with its default.
-	slots, maxKnown := opts.MaxConcurrentFetches, opts.MaxCacheEntries
+	slots, timeout := opts.MaxConcurrentFetches, opts.Timeout
 	if slots <= 0 {
 		slots = wba.DefaultMaxConcurrentFetches
 	}
-	if maxKnown <= 0 {
-		maxKnown = wba.DefaultMaxCacheEntries
+	if timeout <= 0 {
+		timeout = wba.DefaultFetchTimeout
 	}
 	return &keyResolver{
-		fetcher:  wba.NewFetcher(opts),
-		slots:    make(chan struct{}, slots),
-		known:    make(map[string]bool),
-		maxKnown: maxKnown,
-		lookups:  make(map[string]*lookup),
+		fetcher:   wba.NewFetcher(opts),
+		slots:     make(chan struct{}, slots),
+		hostShare: max(slots/4, 1),
+		timeout:   timeout,
+		lookups:   make(map[string]*lookup),
+		hosts:     make(map[string]*lookupHost),
 	}
 }
 
 func (r *keyResolver) Resolve(ctx context.Context, where wba.Lookup) (*wba.Directory, *url.URL, error) {
 	key := where.Key()
 	r.mu.Lock()
-	if r.known[key] {
+	// A started lookup leaves r.lookups only after the fetcher has cached its
+	// result, so with mu held a request cannot miss both.
+	if dir, id, final, err := r.fetcher.Cached(where); final {
 		r.mu.Unlock()
-		// A download that the fetcher starts outlives the request and keeps
-		// the values of the context it gets, so it gets the request's
-		// cancellation without the request.
-		fctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		defer context.AfterFunc(ctx, cancel)()
-		return r.fetcher.Resolve(fctx, where)
+		return dir, id, err
 	}
 	l := r.lookups[key]
 	if l == nil {
 		l = &lookup{abandoned: make(chan struct{}), done: make(chan struct{})}
 		r.lookups[key] = l
-		go r.run(key, where, l)
+		// All URLs of a lookup are on one host.
+		name := where.URLs[0].Hostname()
+		host := r.hosts[name]
+		if host == nil {
+			host = &lookupHost{slots: make(chan struct{}, r.hostShare)}
+			r.hosts[name] = host
+		}
+		host.lookups++
+		go r.run(key, where, l, name, host)
 	}
 	l.waiters++
 	r.mu.Unlock()
 
-	select {
-	case <-l.done:
-		return l.dir, l.id, l.err
-	case <-ctx.Done():
-		r.mu.Lock()
-		l.waiters--
-		if l.waiters == 0 && !l.started {
-			delete(r.lookups, key)
-			close(l.abandoned)
+	timeout := time.NewTimer(r.timeout)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-l.done:
+			return l.dir, l.id, l.err
+		case <-ctx.Done():
+			r.mu.Lock()
+			r.leave(key, l)
+			r.mu.Unlock()
+			return nil, nil, fmt.Errorf("%w: %w", wba.ErrFetchFailed, ctx.Err())
+		case <-timeout.C:
+			r.mu.Lock()
+			if l.started {
+				// The download has its own limit, and the timer does not
+				// fire again.
+				r.mu.Unlock()
+				continue
+			}
+			r.leave(key, l)
+			r.mu.Unlock()
+			dir, id, _, err := r.fetcher.Cached(where)
+			if dir == nil && err == nil {
+				err = fmt.Errorf("%w: lookup did not start within %s", wba.ErrFetchFailed, r.timeout)
+			}
+			return dir, id, err
 		}
-		r.mu.Unlock()
-		return nil, nil, fmt.Errorf("%w: %w", wba.ErrFetchFailed, ctx.Err())
 	}
 }
 
-// run hands l to the fetcher once it gets a slot, unless no request waits for
-// it by then.
-func (r *keyResolver) run(key string, where wba.Lookup, l *lookup) {
+// leave takes one request off l, and drops l when it was the last one and l
+// has not started. The caller holds mu.
+func (r *keyResolver) leave(key string, l *lookup) {
+	l.waiters--
+	if l.waiters == 0 && !l.started {
+		delete(r.lookups, key)
+		close(l.abandoned)
+	}
+}
+
+// run hands l to the fetcher once it gets a place of its host and a slot,
+// unless no request waits for it by then.
+func (r *keyResolver) run(key string, where wba.Lookup, l *lookup, name string, host *lookupHost) {
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		host.lookups--
+		if host.lookups == 0 {
+			delete(r.hosts, name)
+		}
+	}()
+	select {
+	case host.slots <- struct{}{}:
+		defer func() { <-host.slots }()
+	case <-l.abandoned:
+		return
+	}
 	select {
 	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
 	case <-l.abandoned:
 		return
 	}
@@ -338,25 +402,14 @@ func (r *keyResolver) run(key string, where wba.Lookup, l *lookup) {
 	if l.waiters == 0 {
 		// The last request left as the slot came free.
 		r.mu.Unlock()
-		<-r.slots
 		return
 	}
 	l.started = true
 	r.mu.Unlock()
 
 	l.dir, l.id, l.err = r.fetcher.Resolve(context.Background(), where)
-	<-r.slots
 
 	r.mu.Lock()
-	if l.err == nil {
-		if len(r.known) >= r.maxKnown {
-			for k := range r.known {
-				delete(r.known, k)
-				break
-			}
-		}
-		r.known[key] = true
-	}
 	delete(r.lookups, key)
 	r.mu.Unlock()
 	close(l.done)
@@ -387,6 +440,11 @@ type recordedNonce struct {
 const recordedNoncesVar = "web_bot_auth.recorded_nonces"
 
 func (s sharedNonceStore) CheckAndRecord(ctx context.Context, scope, nonce string, until time.Time) (bool, error) {
+	// An agent can send a nonce of any length, and its digest has one size. The
+	// digest is in hex because a store that compares without case would confuse
+	// two base64 values.
+	digest := sha256.Sum256([]byte(nonce))
+	nonce = hex.EncodeToString(digest[:])
 	key := recordedNonce{s.id, scope, nonce}
 	recorded, _ := caddyhttp.GetVar(ctx, recordedNoncesVar).(map[recordedNonce]bool)
 	if recorded[key] {
@@ -540,8 +598,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	// so it is removed before anything else, which keeps it off every path
 	// out of this handler, including blocked requests that handle_errors
 	// routes send upstream. A signature that covers it never verifies. CGI
-	// upstreams pass headers whose names differ only in case, '-', '_' or '.'
-	// under one name, so a copy with any such spelling is removed too.
+	// upstreams can pass headers whose names differ only in case or in which
+	// punctuation they have under one name, so a copy with any such spelling is
+	// removed too.
 	if h.IdentityHeader != "" {
 		identity := cgiName(h.IdentityHeader)
 		for name := range r.Header {
@@ -635,19 +694,54 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return caddyhttp.Error(status, fmt.Errorf("blocked %s request: %s", outcome, reason))
 	}
 	if err == nil && h.IdentityHeader != "" {
+		// Caddy's reverse_proxy removes each header that Connection names. A
+		// signature may cover Connection, so it changes only after the check.
+		removeConnectionOption(r.Header, h.IdentityHeader)
 		r.Header.Set(h.IdentityHeader, agent)
 	}
 	return next.ServeHTTP(w, r)
 }
 
-// cgiName returns the name under which CGI upstreams pass the header named
-// header, without the HTTP_ prefix: Caddy's php_fastcgi upper-cases the name
-// and turns '-' into '_', and PHP also turns '.' into '_'.
-func cgiName(header string) string {
-	return strings.ToUpper(cgiNameReplacer.Replace(header))
+// removeConnectionOption removes the options that equal name, compared without
+// case, from the Connection lines in header, and each line that this leaves
+// empty. Other options and lines stay as sent.
+func removeConnectionOption(header http.Header, name string) {
+	isName := func(option string) bool {
+		return strings.EqualFold(textproto.TrimString(option), name)
+	}
+	var lines []string
+	for _, line := range header["Connection"] {
+		if options := strings.Split(line, ","); slices.ContainsFunc(options, isName) {
+			line = textproto.TrimString(strings.Join(slices.DeleteFunc(options, isName), ","))
+			if line == "" {
+				continue
+			}
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		delete(header, "Connection")
+		return
+	}
+	header["Connection"] = lines
 }
 
-var cgiNameReplacer = strings.NewReplacer("-", "_", ".", "_")
+// cgiName returns header's name with its letters in upper case and every
+// character that is not an ASCII letter or digit as '_'. Two headers with the
+// same result can reach a CGI app as one variable. Caddy's php_fastcgi turns
+// '-' into '_', PHP also turns '.' into '_', and lighttpd turns every such
+// character into '_'.
+func cgiName(header string) string {
+	return strings.Map(func(c rune) rune {
+		switch {
+		case 'a' <= c && c <= 'z':
+			return c - 'a' + 'A'
+		case 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+			return c
+		}
+		return '_'
+	}, header)
+}
 
 // blockStatus returns the status code with which mode blocks a request that
 // the verifier checked with err, and whether the response is a challenge. A zero

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yaronf/httpsign"
 	"golang.org/x/sync/singleflight"
@@ -42,6 +43,18 @@ const (
 	MaxNegativeTTL = 5 * time.Minute
 )
 
+const (
+	// maxErrorLength bounds the message of a failed lookup in bytes.
+	maxErrorLength = 256
+
+	// maxValidatorLength bounds an ETag or a Last-Modified in bytes.
+	maxValidatorLength = 256
+
+	// maxQuotedLength bounds a value quoted in an error message in bytes,
+	// before quoting makes it longer.
+	maxQuotedLength = 64
+)
+
 var (
 	ErrFetchRefused     = errors.New("samesame: directory fetch refused")
 	ErrFetchFailed      = errors.New("samesame: directory fetch failed")
@@ -50,6 +63,55 @@ var (
 	ErrBlockedAddress   = errors.New("samesame: address is not publicly routable")
 	ErrDirectoryUnbound = errors.New("samesame: directory key has no valid response signature")
 )
+
+// lookupErrorKinds are the package errors that a failed lookup can wrap.
+var lookupErrorKinds = []error{
+	ErrFetchFailed,
+	ErrNotADirectory,
+	ErrDirectoryTooBig,
+	ErrMalformedDirectory,
+	ErrTooManyKeys,
+	ErrBlockedAddress,
+}
+
+// lookupError is a failed lookup as the cache keeps it. The original error can
+// hold a whole certificate chain or response header, so a lookupError wraps
+// only the package errors found in it.
+type lookupError struct {
+	message string
+	kinds   []error
+}
+
+func newLookupError(err error) *lookupError {
+	e := &lookupError{message: truncate(err.Error(), maxErrorLength)}
+	for _, kind := range lookupErrorKinds {
+		if errors.Is(err, kind) {
+			e.kinds = append(e.kinds, kind)
+		}
+	}
+	return e
+}
+
+func (e *lookupError) Error() string { return e.message }
+
+func (e *lookupError) Unwrap() []error { return e.kinds }
+
+// truncate returns the start of s, at most n bytes, without splitting a rune.
+// When it cuts s, the result is a copy, because a substring keeps all of s in
+// memory.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	// In valid UTF-8, a rune starts at most three bytes back.
+	for range utf8.UTFMax - 1 {
+		if utf8.RuneStart(s[n]) {
+			break
+		}
+		n--
+	}
+	return strings.Clone(s[:n])
+}
 
 // FetcherOptions configures a Fetcher.
 type FetcherOptions struct {
@@ -186,7 +248,10 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 		// per key, which for many RSA keys exceeds 16 KiB.
 		MaxResponseHeaderBytes: 64 << 10,
 		ForceAttemptHTTP2:      true,
-		IdleConnTimeout:        90 * time.Second,
+		// A limit on idle connections does not close HTTP/2 connections, and
+		// a directory is rarely fetched twice within the time a connection
+		// would stay idle.
+		DisableKeepAlives: true,
 	}
 
 	return &Fetcher{
@@ -208,39 +273,17 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 // fresh, and the identifier of the URL it came from. The whole lookup is
 // cached under its Key.
 //
-// A failed lookup never evicts a cached directory (protocol draft Section
-// 6.10). The last good directory keeps being returned until a lookup
-// succeeds. A successful lookup always replaces it, even if keys disappear.
+// A failed lookup never replaces the directory cached under its own key
+// (protocol draft Section 6.10). The last good directory keeps being returned
+// until a lookup succeeds or a full cache evicts it. A successful lookup always
+// replaces it, even if keys disappear. In a full cache, a new failed lookup
+// takes the place of another failed lookup when there is one.
 func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.URL, error) {
-	for _, u := range lookup.URLs {
-		if u.Scheme != "https" {
-			return nil, nil, fmt.Errorf("%w: %s is not https", ErrFetchRefused, u)
-		}
-		if len(f.opts.AllowedHosts) != 0 && !slices.Contains(f.opts.AllowedHosts, u.Host) {
-			return nil, nil, fmt.Errorf("%w: host %s is not allowed", ErrFetchRefused, u.Host)
-		}
+	if dir, identifier, final, err := f.Cached(lookup); final {
+		return dir, identifier, err
 	}
 
 	key := lookup.Key()
-	now := f.opts.Now()
-
-	f.mu.Lock()
-	e := f.cache[key]
-	switch {
-	case e != nil && e.dir != nil && now.Before(e.freshUntil):
-		dir, source := e.dir, e.source
-		f.mu.Unlock()
-		return dir, IdentifierOf(source), nil
-	case e != nil && now.Before(e.retryAfter):
-		dir, source, err := e.dir, e.source, e.lastFailure
-		f.mu.Unlock()
-		if dir != nil {
-			return dir, IdentifierOf(source), nil
-		}
-		return nil, nil, err
-	}
-	f.mu.Unlock()
-
 	// Detach from the caller's cancellation: other callers may be waiting
 	// on this fetch. f.opts.Timeout still bounds it.
 	ch := f.group.DoChan(key, func() (any, error) {
@@ -257,6 +300,40 @@ func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.
 		// The fetch keeps running for other callers and fills the cache.
 		return nil, nil, fmt.Errorf("%w: %w", ErrFetchFailed, ctx.Err())
 	}
+}
+
+// Cached returns what the cache holds for lookup, without a download. It is
+// the key directory, also a stale one, with its identifier, or the error when
+// the lookup is refused or waits after a failure. With nothing cached, all of
+// them are nil. final reports whether Resolve would return the same without a
+// download.
+func (f *Fetcher) Cached(lookup Lookup) (dir *Directory, identifier *url.URL, final bool, err error) {
+	for _, u := range lookup.URLs {
+		if u.Scheme != "https" {
+			return nil, nil, true, fmt.Errorf("%w: %s is not https", ErrFetchRefused, u)
+		}
+		if len(f.opts.AllowedHosts) != 0 && !slices.Contains(f.opts.AllowedHosts, u.Host) {
+			return nil, nil, true, fmt.Errorf("%w: host %s is not allowed", ErrFetchRefused, u.Host)
+		}
+	}
+
+	key := lookup.Key()
+	now := f.opts.Now()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.cache[key]
+	if e == nil {
+		return nil, nil, false, nil
+	}
+	waiting := now.Before(e.retryAfter)
+	if e.dir != nil {
+		return e.dir, IdentifierOf(e.source), waiting || now.Before(e.freshUntil), nil
+	}
+	if waiting {
+		return nil, nil, true, e.lastFailure
+	}
+	return nil, nil, false, nil
 }
 
 // resolved is a directory that a lookup found, with its identifier.
@@ -317,6 +394,7 @@ func (f *Fetcher) refresh(ctx context.Context, key string, lookup Lookup) (resol
 	}
 
 	if err != nil {
+		err = newLookupError(err)
 		e.failures++
 		e.lastFailure = err
 		e.retryAfter = now.Add(f.backoff(e.failures, res.retryAfter))
@@ -327,6 +405,8 @@ func (f *Fetcher) refresh(ctx context.Context, key string, lookup Lookup) (resol
 	}
 
 	if !res.notModified {
+		// The key errors quote the directory, and no caller reads them.
+		res.dir.Invalid = nil
 		e.dir = res.dir
 		e.source = fetched
 		e.etag = res.etag
@@ -350,22 +430,26 @@ func (f *Fetcher) backoff(failures int, retryAfter time.Duration) time.Duration 
 	return min(d, MaxNegativeTTL)
 }
 
-// evictLocked makes room for a new cache entry, preferring entries that
-// are stale and not backing off.
+// evictLocked makes room for a new cache entry. It prefers entries without a
+// directory, then entries that are stale and not backing off.
 func (f *Fetcher) evictLocked(now time.Time) {
 	if len(f.cache) < f.opts.MaxCacheEntries {
 		return
 	}
+	var victim string
+	// stale reports whether victim is stale and not backing off.
+	var stale bool
 	for k, e := range f.cache {
-		if now.After(e.freshUntil) && now.After(e.retryAfter) {
-			delete(f.cache, k)
-			return
+		if e.dir == nil {
+			victim = k
+			break
+		}
+		if !stale {
+			victim = k
+			stale = now.After(e.freshUntil) && now.After(e.retryAfter)
 		}
 	}
-	for k := range f.cache {
-		delete(f.cache, k)
-		return
-	}
+	delete(f.cache, victim)
 }
 
 type fetchResult struct {
@@ -434,7 +518,7 @@ func (f *Fetcher) fetch(ctx context.Context, identifier *url.URL, etag, lastModi
 	if wellKnown {
 		mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if err != nil || mt != MediaTypeDirectory {
-			return result, fmt.Errorf("%w: %s: content type %q", ErrNotADirectory, identifier, resp.Header.Get("Content-Type"))
+			return result, fmt.Errorf("%w: %s: content type %q", ErrNotADirectory, identifier, truncate(resp.Header.Get("Content-Type"), maxQuotedLength))
 		}
 	}
 
@@ -458,10 +542,20 @@ func (f *Fetcher) fetch(ctx context.Context, identifier *url.URL, etag, lastModi
 	}
 
 	result.dir = dir
-	result.etag = resp.Header.Get("ETag")
-	result.lastModified = resp.Header.Get("Last-Modified")
+	result.etag = validator(resp.Header, "ETag")
+	result.lastModified = validator(resp.Header, "Last-Modified")
 	result.ttl = f.ttl(resp.Header)
 	return result, nil
+}
+
+// validator returns the value of the header name, or "" when it is too long to
+// keep. A directory without validators is downloaded again in full.
+func validator(h http.Header, name string) string {
+	v := h.Get(name)
+	if len(v) > maxValidatorLength {
+		return ""
+	}
+	return v
 }
 
 // acceptJWKSet is the Accept header of a fetch away from the well-known URI.
@@ -658,6 +752,8 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),     // reserved
 	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64, can reach IPv4 internals
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // local-use NAT64
+	netip.MustParsePrefix("2001::/32"),       // Teredo
 	netip.MustParsePrefix("2001:db8::/32"),   // documentation
 	netip.MustParsePrefix("2002::/16"),       // 6to4, can embed private IPv4
+	netip.MustParsePrefix("fec0::/10"),       // deprecated site-local
 }
