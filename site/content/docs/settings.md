@@ -112,9 +112,9 @@ origin itself, and its well-known URL is downloaded once for each query such a
 value carries. One host can therefore receive as many downloads as distinct
 URLs are named on it. In all, at most `max_concurrent_fetches` downloads run
 at once and at most `max_cache_entries` values are cached; when the cache is
-full, each new value pushes out another, preferring one that is stale and not
-waiting after a failure. `allowed_hosts` is the setting that limits which
-hosts Aegis contacts.
+full, each new value pushes out another, preferring one whose downloads have
+only failed, then one that is stale and not waiting after a failure.
+`allowed_hosts` is the setting that limits which hosts Aegis contacts.
 
 `allowed_hosts` limits discovery to the listed hosts. A correctly signed
 request from an agent on any other host gets `unverified` with reason
