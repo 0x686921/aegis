@@ -23,6 +23,11 @@ section for that version. Merging the pull request tags the release.
 ### Fixed
 
 - Aegis now keeps only the key material of a key directory in its cache; it used to keep every other member of each key too, such as a certificate chain in `x5c`, which took memory for nothing.
+- Aegis now keeps at most 256 bytes of the error message of a failed key directory download, and no longer keeps the errors about single keys that it ignored in a directory; it used to keep both in full, which took memory for nothing.
+- Aegis now ignores an `ETag` or `Last-Modified` longer than 256 bytes in the response with a key directory; it used to keep it and send it back. A server that sends only such values gets no conditional request, so it has to send the whole directory again once that is stale.
+- When the key directory cache is full, Aegis now first drops a `Signature-Agent` value whose downloads have only failed; it could drop a stale key directory instead, and an agent whose server was down at that moment then got `unverified` with reason `discovery_failed` instead of `verified`.
+- Aegis now closes the connection to a key directory server after each download; it used to keep it open for up to 90 seconds.
+- Aegis no longer connects to addresses in `fec0::/10`, the deprecated site-local range, or in `2001::/32`, the Teredo range, to download a key directory; an agent whose key directory is only there now gets `unverified` with reason `discovery_failed`.
 
 ## [0.3.1] - 2026-12-23
 
