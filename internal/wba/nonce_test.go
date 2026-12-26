@@ -114,6 +114,59 @@ func TestMemoryNonceStoreEvictsLargestScopeFirst(t *testing.T) {
 	mustCheck(t, s, "big", "b-soon", now.Add(time.Hour), true)
 }
 
+// The scopes on one host name count together, so a full store keeps the nonces
+// of a host that holds fewer, also when those expire first.
+func TestMemoryNonceStoreEvictsByHost(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, scope string }{
+		{"many paths", "https://other.example/%d"},
+		{"many ports", "https://other.example:%d/d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			const first = "https://first.example/d"
+			s, now := testNonceStore(64)
+			mustCheck(t, s, first, "h1", now.Add(time.Hour), true)
+			mustCheck(t, s, first, "h2", now.Add(time.Hour), true)
+			for i := range 200 {
+				mustCheck(t, s, fmt.Sprintf(tc.scope, 1024+i), "n", now.Add(2*time.Hour), true)
+			}
+
+			mustCheck(t, s, first, "h1", now.Add(time.Hour), false)
+			mustCheck(t, s, first, "h2", now.Add(time.Hour), false)
+		})
+	}
+}
+
+func TestGroupOf(t *testing.T) {
+	t.Parallel()
+
+	for scope, want := range map[string]string{
+		"https://Agent.Example:8443/d?q=1": "agent.example",
+		"https://[2001:db8::1]:8443/d":     "2001:db8::1",
+		"keyid:abc":                        "keyid:abc",
+		"https://:8443/d":                  "https://:8443/d",
+	} {
+		if got := groupOf(scope); got != want {
+			t.Errorf("groupOf(%q) = %q, want %q", scope, got, want)
+		}
+	}
+}
+
+// Scopes on one host name still have nonces of their own.
+func TestMemoryNonceStoreChecksFullScope(t *testing.T) {
+	t.Parallel()
+
+	s, now := testNonceStore(4)
+	until := now.Add(time.Hour)
+	for _, scope := range []string{"https://agent.example/a", "https://agent.example/b"} {
+		mustCheck(t, s, scope, "n", until, true)
+		mustCheck(t, s, scope, "n", until, false)
+	}
+}
+
 // A sustained flood must not grow internal state past the capacity bound.
 func TestMemoryNonceStoreBoundedUnderFlood(t *testing.T) {
 	t.Parallel()

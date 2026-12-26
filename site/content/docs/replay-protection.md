@@ -35,10 +35,12 @@ each of them can verify it.
 
 `max_nonces` sets how many nonces the directives with that value remember at
 once, together. When they remember that many, each new nonce makes them
-forget the soonest-expiring nonce of the agent with the most nonces, and a
-replay of the forgotten one gets `verified`. Once an agent that floods the
-site with signed requests holds more nonces than any other agent, each of its
-new nonces pushes out one of its own.
+forget the soonest-expiring nonce of the host with the most nonces, and a
+replay of the forgotten one gets `verified`. The host is the host name in the
+URL of the agent's key directory, without the port, so agents on one host share
+that count. Once a host has more nonces than any other host, each new nonce of
+its agents pushes out one of that host's own. Signed requests from agents on
+many hosts can still push out another agent's nonces.
 
 A config reload keeps the nonces of each `max_nonces` value that a directive
 of the new config still has. An absent `max_nonces` counts as a value of its

@@ -19,6 +19,9 @@ web_bot_auth {
 }
 ```
 
+An RSA key must have 2048 to 8192 bits. Aegis ignores any other RSA key in a
+key directory.
+
 A request can carry several Web Bot Auth signatures, for example an ML-DSA-44
 and an Ed25519 one from an agent that moves to ML-DSA-44. Aegis checks
 exactly one of them, chosen as the crate chooses, and the request gets that
