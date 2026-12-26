@@ -318,8 +318,11 @@ func TestMemoryNonceStoreManyScopes(t *testing.T) {
 		return time.Since(start)
 	}
 
-	few := run(8)
-	many := run(inserts) // every insert its own scope
+	// A busy machine can stall any run, so the shortest of three counts.
+	few, many := run(8), run(inserts) // many gives every insert its own scope
+	for range 2 {
+		few, many = min(few, run(8)), min(many, run(inserts))
+	}
 	if ratio := float64(many) / float64(few); ratio > 10 {
 		t.Errorf("inserts over many scopes took %.1fx as long as over few (%s vs %s)", ratio, many, few)
 	}
