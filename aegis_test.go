@@ -1,6 +1,7 @@
 package aegis
 
 import (
+	"bufio"
 	"cmp"
 	"crypto"
 	"crypto/ed25519"
@@ -1013,18 +1014,24 @@ func TestMaxNonces(t *testing.T) {
 
 func TestIdentityHeader(t *testing.T) {
 	agent, other := newAgent(t), newAgent(t)
+	// PHP reads the second name as the same header, and some CGI upstreams the
+	// last two as well. Caddy v2.11.4 passes all of them upstream.
+	names := []string{"Web-Bot-Auth-Agent", "Web.Bot.Auth.Agent", "Web~Bot~Auth~Agent", "Web!Bot!Auth!Agent"}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, "%q", slices.Concat(r.Header.Values("Web-Bot-Auth-Agent"), r.Header.Values("Web.Bot.Auth.Agent")))
+		var values []string
+		for _, name := range names {
+			values = append(values, r.Header.Values(name)...)
+		}
+		_, _ = fmt.Fprintf(w, "%q", values)
 	}))
 	t.Cleanup(upstream.Close)
 	addr := upstream.Listener.Addr().String()
 
 	// The values of the header that the upstream receives from each kind of
-	// request. Every request also carries two copies of the header from the
-	// client, which claim to be the other agent: one as Web-Bot-Auth-Agent,
-	// and one as Web.Bot.Auth.Agent, which PHP reads as the same header and
-	// which Caddy v2.11.4 passes upstream.
-	verified, claimed, none := fmt.Sprintf("[%q]", agent.directory), fmt.Sprintf("[%q %q]", other.directory, other.directory), "[]"
+	// request. Every request also carries a copy of the header from the client
+	// under each of the names, which claims to be the other agent.
+	verified, none := fmt.Sprintf("[%q]", agent.directory), "[]"
+	claimed := fmt.Sprintf("%q", slices.Repeat([]string{other.directory}, len(names)))
 	for _, tc := range []struct {
 		name, directives                        string
 		verified, invalid, unverified, unsigned string
@@ -1061,8 +1068,9 @@ func TestIdentityHeader(t *testing.T) {
 				{"unsigned", get(t, s.url), tc.unsigned},
 			} {
 				t.Run(req.name, func(t *testing.T) {
-					req.r.Header.Set("Web-Bot-Auth-Agent", other.directory)
-					req.r.Header.Set("Web.Bot.Auth.Agent", other.directory)
+					for _, name := range names {
+						req.r.Header.Set(name, other.directory)
+					}
 					if got := s.send(t, req.r); got != req.want {
 						t.Errorf("upstream received %s, want %s", got, req.want)
 					}
@@ -1070,6 +1078,164 @@ func TestIdentityHeader(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIdentityHeaderNamedInConnection checks that the identity header reaches
+// the upstream also when the request's Connection header names it. Caddy's
+// reverse_proxy removes each header that Connection names.
+func TestIdentityHeaderNamedInConnection(t *testing.T) {
+	agent := newAgent(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s %q", r.Header.Get("X-Outcome"), r.Header.Values("Web-Bot-Auth-Agent"))
+	}))
+	t.Cleanup(upstream.Close)
+	s := serve(t, `
+	web_bot_auth {
+		identity_header Web-Bot-Auth-Agent
+	}
+	reverse_proxy `+upstream.Listener.Addr().String()+` {
+		header_up X-Outcome {web_bot_auth.outcome}
+	}`)
+
+	covered := get(t, s.url)
+	covered.Header.Set("Connection", "close, Web-Bot-Auth-Agent")
+	for _, tc := range []struct {
+		name       string
+		r          *http.Request
+		connection []string
+	}{
+		{"only option", sign(t, agent, get(t, s.url)), []string{"Web-Bot-Auth-Agent"}},
+		{"in lowercase after another option", sign(t, agent, get(t, s.url)), []string{"close, web-bot-auth-agent"}},
+		{"on a second line", sign(t, agent, get(t, s.url)), []string{"close", "Web-Bot-Auth-Agent"}},
+		{"covered by the signature", signComponents(t, agent, covered, "@authority", "connection"), covered.Header["Connection"]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.r.Header["Connection"] = tc.connection
+			if got, want := s.send(t, tc.r), fmt.Sprintf("verified [%q]", agent.directory); got != want {
+				t.Errorf("upstream received %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestNextHandlerSeesOtherConnectionOptions(t *testing.T) {
+	agent := newAgent(t)
+	s := serve(t, `
+	web_bot_auth {
+		identity_header Web-Bot-Auth-Agent
+	}
+	templates
+	respond `+"`"+`{{printf "%q" .Req.Header.Connection}}`+"`")
+
+	// Every request has a close option, because the test client adds a line with
+	// one to a request that has none.
+	for _, tc := range []struct {
+		name             string
+		r                *http.Request
+		connection, want []string
+	}{
+		{"between other options", sign(t, agent, get(t, s.url)), []string{"close, Web-Bot-Auth-Agent, X-Other"}, []string{"close, X-Other"}},
+		{"before another option", sign(t, agent, get(t, s.url)), []string{"web-bot-auth-agent , close"}, []string{"close"}},
+		{"on a line of its own", sign(t, agent, get(t, s.url)), []string{"X-Other ,close", "Web-Bot-Auth-Agent", "X-Third"}, []string{"X-Other ,close", "X-Third"}},
+		{"not named", sign(t, agent, get(t, s.url)), []string{"close ,, X-Web-Bot-Auth-Agent"}, []string{"close ,, X-Web-Bot-Auth-Agent"}},
+		{"unsigned request", get(t, s.url), []string{"close, Web-Bot-Auth-Agent"}, []string{"close, Web-Bot-Auth-Agent"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.r.Header["Connection"] = tc.connection
+			if got, want := s.send(t, tc.r), fmt.Sprintf("%q", tc.want); got != want {
+				t.Errorf("next handler saw Connection %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestRemoveConnectionOption(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		connection, want []string
+	}{
+		{"only option", []string{"Web-Bot-Auth-Agent"}, nil},
+		{"first option", []string{"web-bot-auth-agent, close, X-Other"}, []string{"close, X-Other"}},
+		{"middle option", []string{"close, Web-Bot-Auth-Agent, X-Other"}, []string{"close, X-Other"}},
+		{"last option", []string{"close, X-Other, Web-Bot-Auth-Agent"}, []string{"close, X-Other"}},
+		{"twice in one line", []string{"Web-Bot-Auth-Agent, close, web-bot-auth-agent"}, []string{"close"}},
+		{"only option, twice", []string{"Web-Bot-Auth-Agent, web-bot-auth-agent"}, nil},
+		{"several lines", []string{"X-Other ,close", "Web-Bot-Auth-Agent", "X-Third, Web-Bot-Auth-Agent"}, []string{"X-Other ,close", "X-Third"}},
+		{"several lines with no other option", []string{"Web-Bot-Auth-Agent", "web-bot-auth-agent"}, nil},
+		{"no match", []string{"close ,, X-Web-Bot-Auth-Agent", ""}, []string{"close ,, X-Web-Bot-Auth-Agent", ""}},
+		{"no Connection header", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, want := http.Header{"X-Other": {"1"}}, http.Header{"X-Other": {"1"}}
+			if tc.connection != nil {
+				got["Connection"] = tc.connection
+			}
+			if tc.want != nil {
+				want["Connection"] = tc.want
+			}
+			removeConnectionOption(got, "Web-Bot-Auth-Agent")
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("header = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestIdentityHeaderInErrorRoutes checks the config that the docs describe for
+// a handle_errors block that proxies to the app.
+func TestIdentityHeaderInErrorRoutes(t *testing.T) {
+	agent := newAgent(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s %q", r.Header.Get("X-Error"), r.Header.Values("Web-Bot-Auth-Agent"))
+	}))
+	t.Cleanup(upstream.Close)
+	addr := upstream.Listener.Addr().String()
+	s := serve(t, `
+	web_bot_auth {
+		identity_header Web-Bot-Auth-Agent
+	}
+	error /unavailable 503
+	reverse_proxy `+addr+`
+	handle_errors {
+		web_bot_auth {
+			identity_header Web-Bot-Auth-Agent
+		}
+		reverse_proxy `+addr+` {
+			header_up X-Error {err.status_code}
+		}
+	}`)
+
+	t.Run("request that Caddy refuses itself", func(t *testing.T) {
+		// Go's client always sends a Host, so the request is written by hand.
+		_, pool := localTLS()
+		conn, err := tls.Dial("tcp", strings.TrimPrefix(s.url, "https://"), &tls.Config{RootCAs: pool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost:\r\nWeb-Bot-Auth-Agent: client\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(body), "400 []"; got != want {
+			t.Errorf("upstream received %s, want %s", got, want)
+		}
+	})
+
+	t.Run("verified request that fails later", func(t *testing.T) {
+		got := s.send(t, sign(t, agent, get(t, s.url+"/unavailable")))
+		if want := fmt.Sprintf("503 [%q]", agent.directory); got != want {
+			t.Errorf("upstream received %s, want %s", got, want)
+		}
+	})
 }
 
 // TestIdentityHeaderThroughFastCGI checks the identity header that a FastCGI
