@@ -2,9 +2,11 @@ package aegis
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"regexp"
@@ -19,6 +21,7 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 func init() {
@@ -45,6 +48,7 @@ type testBackend struct {
 	hang    chan struct{}           // CheckAndRecord waits for it to close, whatever its context, when set
 	hold    chan struct{}           // the next CheckAndRecord takes it, waits for it to close and then checks
 	panics  any                     // CheckAndRecord panics with it when set
+	limit   int                     // CheckAndRecord returns an error for a nonce with more bytes when set
 }
 
 // backend returns the backend called name, which the test nonce stores with
@@ -100,6 +104,9 @@ func (b *testBackend) CheckAndRecord(ctx context.Context, scope, nonce string, u
 	}
 	if b.fail != nil {
 		return false, b.fail
+	}
+	if b.limit > 0 && len(nonce) > b.limit {
+		return false, errors.New("nonce too long")
 	}
 	key := [2]string{scope, nonce}
 	if _, ok := b.entries[key]; ok {
@@ -198,6 +205,93 @@ func TestNonceStoreRecordsNonces(t *testing.T) {
 
 	if got := s.send(t, r); got != "invalid replay" {
 		t.Errorf("response to the same request sent again = %q, want %q", got, "invalid replay")
+	}
+}
+
+// Both kinds of store hold the digest of a long nonce, and still tell apart two
+// long nonces that differ only in their last byte.
+func TestLongNonce(t *testing.T) {
+	prefix := strings.Repeat("n", 99_999)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(prefix+"a")))
+
+	for _, tc := range []struct {
+		name, settings string
+		holds          func(t *testing.T, scope, nonce string) bool
+	}{
+		{"in memory", "", func(t *testing.T, scope, nonce string) bool {
+			var held bool
+			nonceStores.Range(func(_, store any) bool {
+				fresh, err := store.(*wba.MemoryNonceStore).CheckAndRecord(context.Background(), scope, nonce, time.Now().Add(time.Hour))
+				if err != nil {
+					t.Error(err)
+				}
+				held = held || !fresh
+				return true
+			})
+			return held
+		}},
+		{"with nonce_store", "nonce_store test {\n\t\t\tname a\n\t\t}", func(_ *testing.T, scope, nonce string) bool {
+			a := backend("a")
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			_, ok := a.entries[[2]string{scope, nonce}]
+			return ok
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTestBackends(t)
+			agent := newAgent(t)
+			s := serve(t, `
+	web_bot_auth {
+		`+tc.settings+`
+	}
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+
+			first := signWithNonce(t, agent, get(t, s.url), prefix+"a")
+			second := signWithNonce(t, agent, get(t, s.url), prefix+"b")
+			for _, step := range []struct {
+				name string
+				req  *http.Request
+				want string
+			}{
+				{"first request", first, "verified "},
+				{"first request sent again", first, "invalid replay"},
+				{"request whose nonce has another last byte", second, "verified "},
+				{"that request sent again", second, "invalid replay"},
+			} {
+				if got := s.send(t, step.req); got != step.want {
+					t.Errorf("%s: response = %q, want %q", step.name, got, step.want)
+				}
+			}
+			if !tc.holds(t, agent.directory, digest) {
+				t.Errorf("the store does not hold the nonce as %s", digest)
+			}
+		})
+	}
+}
+
+// The store refuses nonces over 64 bytes. It gets the digest, which is 64 bytes
+// long.
+func TestLongNonceWithStoreThatLimitsLength(t *testing.T) {
+	resetTestBackends(t)
+	agent, other := newAgent(t), newAgent(t)
+	a := backend("a")
+	a.mu.Lock()
+	a.limit = 64
+	a.mu.Unlock()
+	s := serve(t, `
+	web_bot_auth {
+		nonce_store test {
+			name a
+		}
+	}
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+
+	if got := s.send(t, signWithNonce(t, agent, get(t, s.url), strings.Repeat("n", 100_000))); got != "verified " {
+		t.Errorf("response to a request with a long nonce = %q, want %q", got, "verified ")
+	}
+	if got := s.send(t, sign(t, other, get(t, s.url))); got != "verified " {
+		t.Errorf("response to the next request of another agent = %q, want %q", got, "verified ")
 	}
 }
 

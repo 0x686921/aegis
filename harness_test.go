@@ -347,10 +347,24 @@ func signWithoutNonce(t *testing.T, agent testAgent, r *http.Request) *http.Requ
 // member and has no nonce.
 func signComponents(t *testing.T, agent testAgent, r *http.Request, components ...string) *http.Request {
 	t.Helper()
+	return signWithConfig(t, agent, r, httpsign.NewSignConfig(), components...)
+}
+
+// signWithNonce signs r as agent, as signComponents does, but with nonce in
+// the signature, which covers @authority.
+func signWithNonce(t *testing.T, agent testAgent, r *http.Request, nonce string) *http.Request {
+	t.Helper()
+	return signWithConfig(t, agent, r, httpsign.NewSignConfig().SetNonce(nonce), "@authority")
+}
+
+// signWithConfig signs r for signComponents and signWithNonce, with the tag,
+// keyid and expiry of agent's signatures added to cfg.
+func signWithConfig(t *testing.T, agent testAgent, r *http.Request, cfg *httpsign.SignConfig, components ...string) *http.Request {
+	t.Helper()
 	origin := strings.TrimSuffix(agent.directory, samesame.WellKnownPath)
 	r.Header.Set("Signature-Agent", fmt.Sprintf("%s=%q", samesame.DefaultLabel, origin))
 
-	cfg := httpsign.NewSignConfig().
+	cfg = cfg.
 		SetTag(samesame.TagWebBotAuth).
 		SetKeyID(agent.KeyID()).
 		SetExpiresAfter(int64(samesame.DefaultExpiry.Seconds()))
