@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strings"
@@ -643,9 +644,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return caddyhttp.Error(status, fmt.Errorf("blocked %s request: %s", outcome, reason))
 	}
 	if err == nil && h.IdentityHeader != "" {
+		// Caddy's reverse_proxy removes each header that Connection names. A
+		// signature may cover Connection, so it changes only after the check.
+		removeConnectionOption(r.Header, h.IdentityHeader)
 		r.Header.Set(h.IdentityHeader, agent)
 	}
 	return next.ServeHTTP(w, r)
+}
+
+// removeConnectionOption removes the options that equal name, compared without
+// case, from the Connection lines in header, and each line that this leaves
+// empty. Other options and lines stay as sent.
+func removeConnectionOption(header http.Header, name string) {
+	isName := func(option string) bool {
+		return strings.EqualFold(textproto.TrimString(option), name)
+	}
+	var lines []string
+	for _, line := range header["Connection"] {
+		if options := strings.Split(line, ","); slices.ContainsFunc(options, isName) {
+			line = textproto.TrimString(strings.Join(slices.DeleteFunc(options, isName), ","))
+			if line == "" {
+				continue
+			}
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		delete(header, "Connection")
+		return
+	}
+	header["Connection"] = lines
 }
 
 // cgiName returns header's name with its letters in upper case and every
