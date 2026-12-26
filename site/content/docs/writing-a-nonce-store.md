@@ -17,6 +17,7 @@ type NonceStore interface {
 ```
 
 - `scope` is the agent's key directory URL, or `keyid:` and the `keyid` for static keys.
+- `nonce` is the SHA-256 digest of the signature's nonce in lowercase hex, always 64 characters.
 - `until` is the signature's `expires` plus `clock_skew`, after which the nonce may be forgotten.
 - `CheckAndRecord` must check and record atomically, and return `true` when the nonce is fresh. Aegis calls it concurrently.
 - `ctx` carries the `nonce_store_timeout` deadline. `CheckAndRecord` must return once `ctx` is done.

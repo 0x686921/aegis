@@ -29,7 +29,8 @@ type Key struct {
 	// 9964). A signature's keyid parameter must match it.
 	ID string
 
-	// JWK is the public key.
+	// JWK is the public key. It holds only the key material, without the other
+	// members of the JWK it came from, such as kid and x5c.
 	JWK jwk.Key
 
 	// NotBefore and Expires come from the nbf and exp members, and are zero
@@ -45,7 +46,8 @@ type Key struct {
 
 // NewKey validates a public JWK for Web Bot Auth and returns it as a Key
 // with ID set to its thumbprint. It rejects private and symmetric keys and
-// key types or sizes this package cannot verify. KeyResolver
+// key types or sizes this package cannot verify. Members of k that are not key
+// material are dropped, so a cached Key does not hold them. KeyResolver
 // implementations should build Directory keys with it.
 func NewKey(k jwk.Key) (Key, error) {
 	if k == nil {
@@ -70,12 +72,16 @@ func NewKey(k jwk.Key) (Key, error) {
 		return Key{}, fmt.Errorf("%w: %w", ErrInvalidKey, err)
 	}
 
-	id, err := Thumbprint(k)
+	material, err := jwk.Import[jwk.Key](raw)
+	if err != nil {
+		return Key{}, fmt.Errorf("%w: %w", ErrInvalidKey, err)
+	}
+	id, err := Thumbprint(material)
 	if err != nil {
 		return Key{}, err
 	}
 
-	return Key{ID: id, JWK: k, newVerifier: newV, alg: alg}, nil
+	return Key{ID: id, JWK: material, newVerifier: newV, alg: alg}, nil
 }
 
 // isPrivate reports whether k carries private key material.
@@ -115,7 +121,8 @@ type Directory struct {
 
 	// Invalid holds one error per key that was dropped while parsing. The
 	// protocol draft says verifiers should reject malformed entries, so one
-	// bad key does not reject the whole directory.
+	// bad key does not reject the whole directory. A directory from a Fetcher
+	// has none of them.
 	Invalid []error
 }
 
@@ -173,7 +180,7 @@ func parseDirectoryKey(raw json.RawMessage, opts DirectoryOptions, wellKnown boo
 		return Key{}, fmt.Errorf("%w: %w", ErrInvalidKey, err)
 	}
 	if meta.Use != nil && *meta.Use != string(jwk.ForSignature) {
-		return Key{}, fmt.Errorf("%w: use is %q, not %q", ErrInvalidKey, *meta.Use, jwk.ForSignature)
+		return Key{}, fmt.Errorf("%w: use is %q, not %q", ErrInvalidKey, truncate(*meta.Use, maxQuotedLength), jwk.ForSignature)
 	}
 
 	k, err := jwk.ParseKey(raw)
@@ -190,7 +197,7 @@ func parseDirectoryKey(raw json.RawMessage, opts DirectoryOptions, wellKnown boo
 	// Protocol draft Section 5.5: a kid in a well-known directory MUST be the
 	// thumbprint.
 	if wellKnown && meta.Kid != nil && *meta.Kid != id {
-		return Key{}, fmt.Errorf("%w: kid %q is not the key thumbprint %q", ErrInvalidKey, *meta.Kid, id)
+		return Key{}, fmt.Errorf("%w: kid %q is not the key thumbprint %q", ErrInvalidKey, truncate(*meta.Kid, maxQuotedLength), id)
 	}
 
 	if !opts.AllowTestKeys && IsTestKey(id) {

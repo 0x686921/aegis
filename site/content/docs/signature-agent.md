@@ -22,7 +22,9 @@ differ, with the reason. These forms verify:
 | `"https://chatgpt.com"`, the older single-string form that ChatGPT sends | `https://chatgpt.com/.well-known/http-message-signatures-directory` only | that URL |
 
 The agent value is the URL that answered, without its query, with the scheme
-and host in lowercase and without the port `443`. A key directory at the
+and host in lowercase and without the port `443`. Key directories on one host
+and path that differ only in the query therefore have the same agent value,
+and a route that matches it admits all of them. A key directory at the
 well-known path must be served as
 `application/http-message-signatures-directory+json`, and Aegis ignores a key
 there whose `kid` is not the key's thumbprint. At any other URL, any media
@@ -44,6 +46,8 @@ that covers it gets `unverified` with reason `key_unknown`. So does a URL with
 a user name or a fragment, and the single-string form covered as
 `"signature-agent";key=...`. A header that does not parse, is empty, has a
 member that is not a String, or has a member without a parameter that is not
-an `https` URL with a host gets `invalid` with reason `malformed`.
+an `https` URL with a host gets `invalid` with reason `malformed`. So does a
+header with a member without a parameter whose URL is longer than 2048 bytes
+or whose host is longer than 253 bytes.
 
 What each value costs in downloads is under [Settings](../settings/).

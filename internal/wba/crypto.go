@@ -26,8 +26,13 @@ const (
 	AlgMLDSA44         = "ml-dsa-44"
 )
 
-// MinRSAKeyBits is the smallest RSA modulus accepted for verifying.
-const MinRSAKeyBits = 2048
+// MinRSAKeyBits and MaxRSAKeyBits are the smallest and the largest RSA modulus
+// accepted for verifying. The time to verify grows with the size of the
+// modulus.
+const (
+	MinRSAKeyBits = 2048
+	MaxRSAKeyBits = 8192
+)
 
 var ErrUnsupportedKey = errors.New("samesame: unsupported signing key")
 
@@ -38,6 +43,9 @@ func checkRSASize(k *rsa.PublicKey) error {
 			bits = k.N.BitLen()
 		}
 		return fmt.Errorf("%w: %d-bit RSA key, need at least %d", ErrUnsupportedKey, bits, MinRSAKeyBits)
+	}
+	if bits := k.N.BitLen(); bits > MaxRSAKeyBits {
+		return fmt.Errorf("%w: %d-bit RSA key, need at most %d", ErrUnsupportedKey, bits, MaxRSAKeyBits)
 	}
 	return nil
 }
