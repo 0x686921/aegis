@@ -9,10 +9,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,6 +24,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/TecharoHQ/samesame"
 )
@@ -647,10 +650,10 @@ func TestFetcherVerifyDirectorySignatures(t *testing.T) {
 				t.Fatalf("Resolve: %v", err)
 			}
 			if len(dir.Keys) != tt.wantKeys {
-				t.Fatalf("want %d keys, got %d: %v", tt.wantKeys, len(dir.Keys), dir.Invalid)
+				t.Fatalf("want %d keys, got %d", tt.wantKeys, len(dir.Keys))
 			}
-			if tt.wantKeys == 0 && !errors.Is(errors.Join(dir.Invalid...), ErrDirectoryUnbound) {
-				t.Errorf("dropped key not reported as unbound: %v", dir.Invalid)
+			if dir.Invalid != nil {
+				t.Errorf("want no key errors, got %v", dir.Invalid)
 			}
 			if tt.wantKeys == 1 && dir.Keys[0].ID != keyID {
 				t.Errorf("wrong key %s", dir.Keys[0].ID)
@@ -711,6 +714,9 @@ func TestDirectorySignatureCreatedInFuture(t *testing.T) {
 			NewFetcher(FetcherOptions{}).dropUnboundKeys(dir, resp, req, []byte(body))
 			if len(dir.Keys) != tt.wantKeys {
 				t.Errorf("want %d keys, got %d: %v", tt.wantKeys, len(dir.Keys), dir.Invalid)
+			}
+			if tt.wantKeys == 0 && !errors.Is(errors.Join(dir.Invalid...), ErrDirectoryUnbound) {
+				t.Errorf("dropped key not reported as unbound: %v", dir.Invalid)
 			}
 		})
 	}
@@ -781,6 +787,480 @@ func TestFetcherTTL(t *testing.T) {
 	}
 }
 
+// serveBody answers every request with body as contentType.
+func serveBody(contentType, body string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		_, _ = io.WriteString(w, body)
+	})
+}
+
+func TestFetcherCachedError(t *testing.T) {
+	t.Parallel()
+
+	packageErrors := []error{ErrFetchFailed, ErrNotADirectory, ErrDirectoryTooBig, ErrMalformedDirectory, ErrTooManyKeys, ErrBlockedAddress}
+	empty := serveBody(MediaTypeDirectory, `{"keys":[]}`)
+
+	for _, tt := range []struct {
+		name    string
+		handler http.Handler
+		// A nil fetcher stands for one that trusts the server.
+		fetcher *Fetcher
+		// The error must wrap these package errors and no others.
+		want     []error
+		wantText string
+		wantHits int64
+	}{
+		{
+			name:     "untrusted certificate",
+			handler:  empty,
+			fetcher:  NewFetcher(FetcherOptions{AllowPrivateAddresses: true}),
+			want:     []error{ErrFetchFailed},
+			wantText: "failed to verify certificate",
+		},
+		{
+			name:     "blocked address",
+			handler:  empty,
+			fetcher:  NewFetcher(FetcherOptions{}),
+			want:     []error{ErrFetchFailed, ErrBlockedAddress},
+			wantText: ErrFetchFailed.Error(),
+		},
+		{
+			name:     "long content type",
+			handler:  serveBody(strings.Repeat("\xff", 60_000), `{"keys":[]}`),
+			want:     []error{ErrNotADirectory},
+			wantText: `content type "\xff`,
+			wantHits: 1,
+		},
+		{
+			name: "long malformed status line",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 "+strings.Repeat("x", 60_000)+"\r\n\r\n")
+				_ = conn.Close()
+			}),
+			want:     []error{ErrFetchFailed},
+			wantText: "malformed HTTP",
+			wantHits: 1,
+		},
+		{
+			name:     "malformed JSON",
+			handler:  serveBody(MediaTypeDirectory, `{"keys":`),
+			want:     []error{ErrMalformedDirectory},
+			wantText: "unexpected end of JSON input",
+			wantHits: 1,
+		},
+		{
+			name:     "too many keys",
+			handler:  serveBody(MediaTypeDirectory, `{"keys":[`+strings.Repeat("0,", DefaultMaxKeys)+`0]}`),
+			want:     []error{ErrTooManyKeys},
+			wantText: "33 keys",
+			wantHits: 1,
+		},
+		{
+			name:     "too large",
+			handler:  serveBody(MediaTypeDirectory, strings.Repeat(" ", DefaultMaxDirectorySize+1)),
+			want:     []error{ErrDirectoryTooBig},
+			wantText: "over 65536 bytes",
+			wantHits: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newTestDirectoryServer(t, tt.handler)
+			f := tt.fetcher
+			if f == nil {
+				f = fetcherFor(t, srv, FetcherOptions{}, nil)
+			}
+
+			_, err := resolve(context.Background(), f, srv.identifier(t))
+			if err == nil {
+				t.Fatal("Resolve succeeded")
+			}
+			if _, cached := resolve(context.Background(), f, srv.identifier(t)); cached != err {
+				t.Errorf("second request got another error: %v", cached)
+			}
+			if got := srv.hits.Load(); got != tt.wantHits {
+				t.Errorf("want %d fetches, got %d", tt.wantHits, got)
+			}
+
+			if n := len(err.Error()); n > 256 {
+				t.Errorf("message has %d bytes, want at most 256", n)
+			}
+			if !strings.Contains(err.Error(), tt.wantText) {
+				t.Errorf("want %q in the message, got %.300s", tt.wantText, err)
+			}
+			for _, e := range packageErrors {
+				if want := slices.Contains(tt.want, e); errors.Is(err, e) != want {
+					t.Errorf("errors.Is(err, %q): want %v", e, want)
+				}
+			}
+			var (
+				certErr   *tls.CertificateVerificationError
+				urlErr    *url.Error
+				syntaxErr *json.SyntaxError
+			)
+			if errors.As(err, &certErr) {
+				t.Error("error holds the certificate error")
+			}
+			if errors.As(err, &urlErr) {
+				t.Error("error holds the HTTP client's error")
+			}
+			if errors.As(err, &syntaxErr) {
+				t.Error("error holds the JSON error")
+			}
+		})
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, in string
+		n        int
+		want     string
+	}{
+		{name: "shorter", in: "abc", n: 4, want: "abc"},
+		{name: "exact", in: "abcd", n: 4, want: "abcd"},
+		{name: "longer", in: "abcde", n: 4, want: "abcd"},
+		{name: "between runes", in: "abéc", n: 4, want: "abé"},
+		{name: "inside a two-byte rune", in: "abcé", n: 4, want: "abc"},
+		{name: "inside a four-byte rune", in: "a\U0001f600", n: 4, want: "a"},
+		{name: "no rune starts", in: strings.Repeat("\x80", 9), n: 8, want: strings.Repeat("\x80", 5)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := truncate(tt.in, tt.n)
+			if got != tt.want {
+				t.Errorf("want %q, got %q", tt.want, got)
+			}
+			if len(tt.in) > tt.n && unsafe.StringData(got) == unsafe.StringData(tt.in) {
+				t.Error("the result shares memory with the input")
+			}
+		})
+	}
+}
+
+func TestFetcherLongKeyMembers(t *testing.T) {
+	t.Parallel()
+
+	key := jwkJSON(t, mustGenerate(t, "ed25519").Public())
+
+	for _, member := range []string{"use", "kid"} {
+		t.Run(member, func(t *testing.T) {
+			t.Parallel()
+
+			// Quoting writes this byte as four.
+			long := strings.Repeat("\x7f", 60_000)
+			body := `{"keys":[` + strings.Replace(key, "{", `{"`+member+`":"`+long+`",`, 1) + `,` + key + `]}`
+
+			dir, err := ParseDirectory([]byte(body), DirectoryOptions{})
+			if err != nil {
+				t.Fatalf("ParseDirectory: %v", err)
+			}
+			if len(dir.Invalid) != 1 || !errors.Is(dir.Invalid[0], ErrInvalidKey) {
+				t.Fatalf("want one %v, got %d errors", ErrInvalidKey, len(dir.Invalid))
+			}
+			msg := dir.Invalid[0].Error()
+			if len(msg) >= 1<<10 {
+				t.Errorf("message has %d bytes, want under 1 KiB", len(msg))
+			}
+			if !strings.Contains(msg, member) {
+				t.Errorf("want %q in the message, got %.300s", member, msg)
+			}
+
+			srv := newTestDirectoryServer(t, serveBody(MediaTypeDirectory, body))
+			f := fetcherFor(t, srv, FetcherOptions{}, nil)
+			for range 2 {
+				dir, err := resolve(context.Background(), f, srv.identifier(t))
+				if err != nil {
+					t.Fatalf("Resolve: %v", err)
+				}
+				if len(dir.Keys) != 1 {
+					t.Errorf("want 1 key, got %d", len(dir.Keys))
+				}
+				if dir.Invalid != nil {
+					t.Errorf("want no key errors, got %d", len(dir.Invalid))
+				}
+			}
+			if got := srv.hits.Load(); got != 1 {
+				t.Errorf("want 1 fetch, got %d", got)
+			}
+		})
+	}
+}
+
+func TestFetcherValidatorLength(t *testing.T) {
+	t.Parallel()
+
+	body := `{"keys":[` + jwkJSON(t, mustGenerate(t, "ed25519").Public()) + `]}`
+	validators := []struct{ response, request string }{
+		{"ETag", "If-None-Match"},
+		{"Last-Modified", "If-Modified-Since"},
+	}
+
+	for i, v := range validators {
+		other := validators[1-i]
+		for _, tt := range []struct {
+			length int
+			kept   bool
+		}{
+			{60_000, false},
+			{257, false},
+			{256, true},
+		} {
+			t.Run(fmt.Sprintf("%s of %d bytes", v.response, tt.length), func(t *testing.T) {
+				t.Parallel()
+
+				value := strings.Repeat("v", tt.length)
+				srv := newTestDirectoryServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", MediaTypeDirectory)
+					w.Header().Set(v.response, value)
+					w.Header().Set(other.response, "other")
+					_, _ = io.WriteString(w, body)
+				}))
+				var now atomic.Pointer[time.Time]
+				start := time.Now()
+				now.Store(&start)
+				f := fetcherFor(t, srv, FetcherOptions{}, &now)
+				wantHits := func(n int64) {
+					t.Helper()
+					dir, err := resolve(context.Background(), f, srv.identifier(t))
+					if err != nil {
+						t.Fatalf("Resolve: %v", err)
+					}
+					if len(dir.Keys) != 1 {
+						t.Errorf("want 1 key, got %d", len(dir.Keys))
+					}
+					if got := srv.hits.Load(); got != n {
+						t.Fatalf("want %d fetches, got %d", n, got)
+					}
+				}
+
+				wantHits(1)
+				wantHits(1)
+				later := start.Add(2 * time.Hour)
+				now.Store(&later)
+				wantHits(2)
+
+				want := ""
+				if tt.kept {
+					want = value
+				}
+				if got := srv.lastRequest().Header.Get(v.request); got != want {
+					t.Errorf("%s: want %d bytes, got %d", v.request, len(want), len(got))
+				}
+				if got := srv.lastRequest().Header.Get(other.request); got != "other" {
+					t.Errorf("%s: want %q, got %q", other.request, "other", got)
+				}
+			})
+		}
+	}
+}
+
+func TestFetcherEvictionOrder(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	past, future := now.Add(-time.Hour), now.Add(time.Hour)
+	fresh := cacheEntry{dir: &Directory{}, freshUntil: future}
+	stale := cacheEntry{dir: &Directory{}, freshUntil: past}
+	staleWaiting := cacheEntry{dir: &Directory{}, freshUntil: past, failures: 1, retryAfter: future}
+	failed := cacheEntry{failures: 1, retryAfter: past}
+	failedWaiting := cacheEntry{failures: 1, retryAfter: future}
+
+	for _, tt := range []struct {
+		name    string
+		entries map[string]cacheEntry
+		// Exactly one of these entries goes.
+		evicted []string
+	}{
+		{
+			name:    "no directory and waiting before stale",
+			entries: map[string]cacheEntry{"stale": stale, "failed 1": failedWaiting, "failed 2": failedWaiting},
+			evicted: []string{"failed 1", "failed 2"},
+		},
+		{
+			name:    "no directory and not waiting before stale",
+			entries: map[string]cacheEntry{"stale 1": stale, "stale 2": stale, "failed": failed},
+			evicted: []string{"failed"},
+		},
+		{
+			name:    "stale before fresh and before stale and waiting",
+			entries: map[string]cacheEntry{"stale": stale, "waiting": staleWaiting, "fresh": fresh},
+			evicted: []string{"stale"},
+		},
+		{
+			name:    "any when all are fresh",
+			entries: map[string]cacheEntry{"fresh 1": fresh, "fresh 2": fresh, "fresh 3": fresh},
+			evicted: []string{"fresh 1", "fresh 2", "fresh 3"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Map order is random, so one run proves nothing.
+			for range 100 {
+				f := NewFetcher(FetcherOptions{MaxCacheEntries: len(tt.entries)})
+				for k, e := range tt.entries {
+					f.cache[k] = &e
+				}
+				f.evictLocked(now)
+
+				var evicted []string
+				for k := range tt.entries {
+					if f.cache[k] == nil {
+						evicted = append(evicted, k)
+					}
+				}
+				if len(evicted) != 1 || !slices.Contains(tt.evicted, evicted[0]) {
+					t.Fatalf("want one of %q evicted, got %q", tt.evicted, evicted)
+				}
+			}
+		})
+	}
+}
+
+// Failed lookups in a full cache take each other's place, and a stale
+// directory still answers once its server is down.
+func TestFetcherFullCacheKeepsDirectory(t *testing.T) {
+	t.Parallel()
+
+	good := mustDirectoryHandler(t, mustGenerate(t, "ed25519"))
+	srv := newTestDirectoryServer(t, good)
+	var now atomic.Pointer[time.Time]
+	start := time.Now()
+	now.Store(&start)
+	f := fetcherFor(t, srv, FetcherOptions{MaxCacheEntries: 3}, &now)
+	at := func(path string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(srv.srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+
+	if _, err := resolve(context.Background(), f, srv.identifier(t)); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	later := start.Add(2 * time.Hour)
+	now.Store(&later)
+	srv.set(status(http.StatusInternalServerError))
+	for i := range 10 {
+		if _, err := resolve(context.Background(), f, at(fmt.Sprintf("/failing/%d", i))); !errors.Is(err, ErrFetchFailed) {
+			t.Fatalf("want %v, got %v", ErrFetchFailed, err)
+		}
+	}
+	dir, err := resolve(context.Background(), f, srv.identifier(t))
+	if err != nil {
+		t.Fatalf("stale directory is gone: %v", err)
+	}
+	if len(dir.Keys) != 1 {
+		t.Errorf("want 1 key, got %d", len(dir.Keys))
+	}
+
+	// New directories still find room once every entry holds a fresh one.
+	srv.set(good)
+	for i := range 5 {
+		before := srv.hits.Load()
+		for range 2 {
+			if _, err := resolve(context.Background(), f, at(fmt.Sprintf("/good/%d", i))); err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+		}
+		if got := srv.hits.Load() - before; got != 1 {
+			t.Errorf("directory %d: want 1 fetch, got %d", i, got)
+		}
+		if len(f.cache) != 3 {
+			t.Errorf("want 3 entries, got %d", len(f.cache))
+		}
+	}
+}
+
+func TestFetcherLeavesNoConnectionOpen(t *testing.T) {
+	t.Parallel()
+
+	good := mustDirectoryHandler(t, mustGenerate(t, "ed25519"))
+
+	for _, tt := range []struct {
+		name  string
+		http2 bool
+		proto string
+	}{
+		{name: "HTTP/1.1", proto: "HTTP/1.1"},
+		{name: "HTTP/2", http2: true, proto: "HTTP/2.0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const servers = 5
+			var (
+				mu     sync.Mutex
+				opened int
+				open   = map[net.Conn]bool{}
+			)
+			pool := x509.NewCertPool()
+			f := NewFetcher(FetcherOptions{TLSConfig: &tls.Config{RootCAs: pool}, AllowPrivateAddresses: true})
+			for range servers {
+				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Proto != tt.proto {
+						t.Errorf("want %s, got %s", tt.proto, r.Proto)
+					}
+					good.ServeHTTP(w, r)
+				}))
+				srv.EnableHTTP2 = tt.http2
+				srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+					mu.Lock()
+					defer mu.Unlock()
+					switch state {
+					case http.StateNew:
+						opened++
+						open[c] = true
+					case http.StateClosed:
+						delete(open, c)
+					}
+				}
+				srv.StartTLS()
+				t.Cleanup(srv.Close)
+				pool.AddCert(srv.Certificate())
+
+				u, err := url.Parse(srv.URL + WellKnownPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := resolve(context.Background(), f, u); err != nil {
+					t.Fatalf("Resolve: %v", err)
+				}
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				mu.Lock()
+				gotOpened, gotOpen := opened, len(open)
+				mu.Unlock()
+				if gotOpened != servers {
+					t.Fatalf("want %d connections, got %d", servers, gotOpened)
+				}
+				if gotOpen == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%d of %d connections are still open", gotOpen, gotOpened)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
 func TestFetcherBackoff(t *testing.T) {
 	t.Parallel()
 
@@ -819,6 +1299,8 @@ func TestCheckPublicAddress(t *testing.T) {
 		{"0.0.0.0:443", false},
 		{"[fd00::1]:443", false},
 		{"[fe80::1]:443", false},
+		{"[fec0::1]:443", false},
+		{"[2001::1]:443", false},
 		{"[::ffff:127.0.0.1]:443", false},
 		{"[64:ff9b::a00:1]:443", false},
 		{"[2002:a00:1::]:443", false},
