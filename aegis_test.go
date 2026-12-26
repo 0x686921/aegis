@@ -362,6 +362,37 @@ func TestSignatureAgentForms(t *testing.T) {
 	}
 }
 
+func TestSignatureAgentLengthLimit(t *testing.T) {
+	s := serve(t, `
+	web_bot_auth
+	respond "{web_bot_auth.outcome} {web_bot_auth.reason}"`)
+
+	for _, tc := range []struct {
+		length   int
+		want     string
+		requests int64
+	}{
+		{2048, "verified ", 1},
+		{2049, "invalid malformed", 0},
+	} {
+		t.Run(strconv.Itoa(tc.length), func(t *testing.T) {
+			// signComponents names the directory in Signature-Agent as it is
+			// when it does not end in the well-known path. The server of the
+			// key directory ignores the query.
+			agent := newAgent(t)
+			agent.directory += "?"
+			agent.directory += strings.Repeat("a", tc.length-len(agent.directory))
+
+			if got := s.send(t, signComponents(t, agent, get(t, s.url), "@authority")); got != tc.want {
+				t.Errorf("response = %q, want %q", got, tc.want)
+			}
+			if got := agent.requests.Load(); got != tc.requests {
+				t.Errorf("key directory requests = %d, want %d", got, tc.requests)
+			}
+		})
+	}
+}
+
 func TestSignatureSurvivesRewrites(t *testing.T) {
 	agent := newAgent(t)
 	for _, tc := range []struct {

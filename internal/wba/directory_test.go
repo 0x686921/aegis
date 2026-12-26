@@ -6,11 +6,14 @@ package wba
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -360,6 +363,120 @@ func TestDirectoryKeyValidity(t *testing.T) {
 			_, ok := dir.Key(tt.id, tt.now)
 			if ok != tt.want {
 				t.Errorf("want %v, got %v", tt.want, ok)
+			}
+		})
+	}
+}
+
+func TestDirectoryRSAKeySize(t *testing.T) {
+	t.Parallel()
+
+	largest := rsaPublicJWK(&rsa.PrivateKey{PublicKey: *rsaPublicKeyOfSize(t, 8192)})
+	tooLarge := rsaPublicJWK(&rsa.PrivateKey{PublicKey: *rsaPublicKeyOfSize(t, 8193)})
+	ed := jwkJSON(t, mustGenerate(t, "ed25519").Public())
+
+	dir, err := ParseDirectory([]byte(`{"keys":[`+tooLarge+`,`+ed+`]}`), DirectoryOptions{})
+	if err != nil {
+		t.Fatalf("ParseDirectory: %v", err)
+	}
+	if len(dir.Keys) != 1 || dir.Keys[0].alg != AlgEd25519 {
+		t.Errorf("want only the ed25519 key, got %d keys", len(dir.Keys))
+	}
+	if len(dir.Invalid) != 1 || !errors.Is(dir.Invalid[0], ErrUnsupportedKey) {
+		t.Errorf("want one %v, got %v", ErrUnsupportedKey, dir.Invalid)
+	}
+
+	dir, err = ParseDirectory([]byte(`{"keys":[`+largest+`]}`), DirectoryOptions{})
+	if err != nil {
+		t.Fatalf("ParseDirectory: %v", err)
+	}
+	if len(dir.Keys) != 1 {
+		t.Errorf("8192-bit key: want 1 key, got %d: %v", len(dir.Keys), dir.Invalid)
+	}
+}
+
+func TestDirectoryKeepsOnlyKeyMaterial(t *testing.T) {
+	t.Parallel()
+
+	// jwx checks that x5c holds certificates but not that they are for the key,
+	// so one certificate does for every key type.
+	certKey := mustGenerate(t, "ed25519")
+	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, certKey.Public(), certKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nbf, exp = 1_000_000, 2_000_000
+
+	for _, tt := range []struct {
+		name string
+		want []string // members left in Key.JWK
+	}{
+		{name: "ed25519", want: []string{"crv", "kty", "x"}},
+		{name: "p256", want: []string{"crv", "kty", "x", "y"}},
+		{name: "p384", want: []string{"crv", "kty", "x", "y"}},
+		{name: "rsa", want: []string{"e", "kty", "n"}},
+		{name: "mldsa44", want: []string{"alg", "kty", "pub"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			plain := jwkJSON(t, mustGenerate(t, tt.name).Public())
+			plainKey, err := jwk.ParseKey([]byte(plain))
+			if err != nil {
+				t.Fatalf("jwk.ParseKey: %v", err)
+			}
+			id, err := Thumbprint(plainKey)
+			if err != nil {
+				t.Fatalf("Thumbprint: %v", err)
+			}
+
+			var want map[string]any
+			if err := json.Unmarshal([]byte(plain), &want); err != nil {
+				t.Fatal(err)
+			}
+			sent := maps.Clone(want)
+			sent["kid"] = id
+			sent["use"] = "sig"
+			sent["nbf"] = nbf
+			sent["exp"] = exp
+			sent["x5c"] = []string{base64.StdEncoding.EncodeToString(der)}
+			sent["contact"] = map[string]any{"name": "operator", "urls": []string{"https://signature-agent.test"}}
+			data, err := json.Marshal(map[string]any{"keys": []any{sent}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dir, err := ParseDirectory(data, DirectoryOptions{})
+			if err != nil {
+				t.Fatalf("ParseDirectory: %v", err)
+			}
+			if len(dir.Keys) != 1 {
+				t.Fatalf("want 1 key, got %d: %v", len(dir.Keys), dir.Invalid)
+			}
+			key := dir.Keys[0]
+
+			data, err = json.Marshal(key.JWK)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if members := slices.Sorted(maps.Keys(got)); !slices.Equal(members, tt.want) {
+				t.Errorf("members: want %q, got %q", tt.want, members)
+			}
+			for _, m := range tt.want {
+				if got[m] != want[m] {
+					t.Errorf("member %s: want %v, got %v", m, want[m], got[m])
+				}
+			}
+			if key.ID != id {
+				t.Errorf("ID: want %s, got %s", id, key.ID)
+			}
+			if key.NotBefore.Unix() != nbf || key.Expires.Unix() != exp {
+				t.Errorf("window: want %d to %d, got %d to %d", nbf, exp, key.NotBefore.Unix(), key.Expires.Unix())
 			}
 		})
 	}

@@ -12,6 +12,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/yaronf/httpsign"
@@ -85,6 +86,40 @@ func signerFunc(key crypto.Signer) (newHTTPSigner, error) {
 		}, nil
 	default:
 		return nil, fmt.Errorf("%w: %T", ErrUnsupportedKey, key)
+	}
+}
+
+// rsaPublicKeyOfSize returns an RSA public key whose modulus has exactly bits
+// bits. The modulus is random and not a product of two primes, because
+// generating a large key is slow. The size checks do not see the difference.
+func rsaPublicKeyOfSize(t *testing.T, bits int) *rsa.PublicKey {
+	t.Helper()
+
+	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), uint(bits)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.SetBit(n, bits-1, 1)
+	n.SetBit(n, 0, 1)
+	return &rsa.PublicKey{N: n, E: 65537}
+}
+
+func TestCheckRSASize(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		bits int
+		err  error
+	}{
+		{bits: 2047, err: ErrUnsupportedKey},
+		{bits: 2048},
+		{bits: 4096},
+		{bits: 8192},
+		{bits: 8193, err: ErrUnsupportedKey},
+	} {
+		if err := checkRSASize(rsaPublicKeyOfSize(t, tt.bits)); !errors.Is(err, tt.err) {
+			t.Errorf("%d bits: want %v, got %v", tt.bits, tt.err, err)
+		}
 	}
 }
 

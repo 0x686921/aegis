@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/dunglas/httpsfv"
@@ -256,6 +257,75 @@ func TestParseSignatureAgent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSignatureAgentLengthLimits(t *testing.T) {
+	t.Parallel()
+
+	// fill returns prefix and suffix with as many letters between them as make
+	// the whole length bytes long.
+	fill := func(length int, prefix, suffix string) string {
+		return prefix + strings.Repeat("a", length-len(prefix)-len(suffix)) + suffix
+	}
+	host := func(length int) string { return fill(length, "", ".test") }
+
+	for _, tt := range []struct {
+		name, value string
+		wantErr     []string // what the error says, nil when the value is accepted
+	}{
+		{name: "value of 2048 bytes", value: fill(2048, "https://signature-agent.test/", "")},
+		{name: "value of 2049 bytes", value: fill(2049, "https://signature-agent.test/", ""), wantErr: []string{"2049", "2048"}},
+		{name: "length is checked before the scheme", value: fill(2049, "http://signature-agent.test/", ""), wantErr: []string{"2049", "2048"}},
+		{name: "host of 253 bytes", value: "https://" + host(253)},
+		{name: "host of 254 bytes", value: "https://" + host(254), wantErr: []string{"254", "253"}},
+		{name: "host of 253 bytes with a port", value: "https://" + host(253) + ":8443/jwks.json"},
+		{name: "host of 254 bytes with a port", value: "https://" + host(254) + ":8443/jwks.json", wantErr: []string{"254", "253"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			parse := func(header string) error {
+				_, err := ParseSignatureAgent(http.Header{HeaderSignatureAgent: {header}})
+				return err
+			}
+			_, err := discoveryURL(tt.value)
+			for form, err := range map[string]error{
+				"discoveryURL": err,
+				"dictionary":   parse(`sig1="` + tt.value + `"`),
+				"legacy":       parse(`"` + tt.value + `"`),
+			} {
+				if tt.wantErr == nil {
+					if err != nil {
+						t.Errorf("%s: want no error, got %v", form, err)
+					}
+					continue
+				}
+				if !errors.Is(err, ErrMalformedSignatureAgent) {
+					t.Errorf("%s: want %v, got %v", form, ErrMalformedSignatureAgent, err)
+					continue
+				}
+				for _, want := range tt.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s: error %q does not say %s", form, err, want)
+					}
+				}
+				if strings.Contains(err.Error(), "aaaa") {
+					t.Errorf("%s: error quotes the value: %v", form, err)
+				}
+			}
+		})
+	}
+
+	t.Run("a skipped member's length is not checked", func(t *testing.T) {
+		t.Parallel()
+
+		value := fill(2049, "https://signature-agent.test/", "")
+		sa, err := ParseSignatureAgent(http.Header{HeaderSignatureAgent: {`sig1="` + value + `";x`}})
+		if err != nil {
+			t.Fatalf("ParseSignatureAgent: %v", err)
+		}
+		checkMember(t, sa.Members[0], wantMember{key: "sig1", value: value, ignored: ErrSkippedAgentMember})
+	})
 }
 
 // parses_signature_agent_vectors, with the vectors of
