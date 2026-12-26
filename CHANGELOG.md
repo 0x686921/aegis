@@ -30,6 +30,8 @@ section for that version. Merging the pull request tags the release.
 - When the key directory cache is full, Aegis now first drops a `Signature-Agent` value whose downloads have only failed; it could drop a stale key directory instead, and an agent whose server was down at that moment then got `unverified` with reason `discovery_failed` instead of `verified`.
 - Aegis now closes the connection to a key directory server after each download; it used to keep it open for up to 90 seconds.
 - Aegis no longer connects to addresses in `fec0::/10`, the deprecated site-local range, or in `2001::/32`, the Teredo range, to download a key directory; an agent whose key directory is only there now gets `unverified` with reason `discovery_failed`.
+- `identity_header` now also removes client copies whose names have any other punctuation in place of its own, such as `Web~Bot~Auth~Agent` for `Web-Bot-Auth-Agent`, which some CGI servers read as the same header; it used to remove only those with `-`, `_` or `.`.
+- A verified request whose `Connection` header names the `identity_header` now reaches the app with that header; `reverse_proxy` used to remove it. Aegis removes the name from `Connection` after the signature check and leaves its other options as sent.
 
 ## [0.3.1] - 2026-12-23
 
