@@ -122,7 +122,9 @@ request from an agent on any other host gets `unverified` with reason
 key directory at any URL counts, because an agent may name any URL as its key
 directory, also a path where the host's users publish files: `allowed_hosts
 chatgpt.com` admits more than ChatGPT's agent. To pin an agent, match its full
-`{web_bot_auth.agent}` in routes. Write each host of the agent's
+`{web_bot_auth.agent}` in routes. That value has no query, so key directories
+on one host and path that differ only in the query have the same value, and a
+match admits all of them. Write each host of the agent's
 `Signature-Agent` value in lowercase, with the port only when it is not 443.
 
 ```caddyfile
