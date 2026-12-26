@@ -48,5 +48,18 @@ A signature whose key's algorithm `algorithms` does not list gets
 The checked signature must cover `"@authority"` or `"@target-uri"` without
 parameters. A signature that covers another one, as `"signature";key="x"`,
 must also cover `"signature-input";key="x"` and every component that `x`
-covers. Otherwise it gets `invalid` with reason `profile`. A signature that
-covers more than 64 components also gets `invalid` with reason `profile`.
+covers. Otherwise it gets `invalid` with reason `profile`. A signature also
+gets `invalid` with reason `profile` when it:
+
+- covers more than 64 components,
+- has more than 128 parameters, its own and those of its components together, or
+- covers components that read more than 64 KiB in total.
+
+For the 64 KiB, Aegis adds up what the components read:
+
+- A header counts in full for each component that names it, also when `key` picks one member. Each header line adds two bytes, and with `bs` it counts in its longer base64 form.
+- `"@query-param"` counts the whole query once, however many different parameters the signature covers. When it covers one parameter several times, the query counts that many times.
+- `"@method"` counts the method and `"@authority"` the host. Every other name that starts with `@`, such as `"@path"`, counts the method, the host and the whole URL each time.
+
+Each byte of the host counts as three. For `"@query-param"`, the query counts
+in its longest percent-encoded form, up to nine bytes for a byte.
