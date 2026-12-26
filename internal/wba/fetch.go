@@ -21,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yaronf/httpsign"
 	"golang.org/x/sync/singleflight"
@@ -42,6 +43,18 @@ const (
 	MaxNegativeTTL = 5 * time.Minute
 )
 
+const (
+	// maxErrorLength bounds the message of a failed lookup in bytes.
+	maxErrorLength = 256
+
+	// maxValidatorLength bounds an ETag or a Last-Modified in bytes.
+	maxValidatorLength = 256
+
+	// maxQuotedLength bounds a value quoted in an error message in bytes,
+	// before quoting makes it longer.
+	maxQuotedLength = 64
+)
+
 var (
 	ErrFetchRefused     = errors.New("samesame: directory fetch refused")
 	ErrFetchFailed      = errors.New("samesame: directory fetch failed")
@@ -50,6 +63,55 @@ var (
 	ErrBlockedAddress   = errors.New("samesame: address is not publicly routable")
 	ErrDirectoryUnbound = errors.New("samesame: directory key has no valid response signature")
 )
+
+// lookupErrorKinds are the package errors that a failed lookup can wrap.
+var lookupErrorKinds = []error{
+	ErrFetchFailed,
+	ErrNotADirectory,
+	ErrDirectoryTooBig,
+	ErrMalformedDirectory,
+	ErrTooManyKeys,
+	ErrBlockedAddress,
+}
+
+// lookupError is a failed lookup as the cache keeps it. The original error can
+// hold a whole certificate chain or response header, so a lookupError wraps
+// only the package errors found in it.
+type lookupError struct {
+	message string
+	kinds   []error
+}
+
+func newLookupError(err error) *lookupError {
+	e := &lookupError{message: truncate(err.Error(), maxErrorLength)}
+	for _, kind := range lookupErrorKinds {
+		if errors.Is(err, kind) {
+			e.kinds = append(e.kinds, kind)
+		}
+	}
+	return e
+}
+
+func (e *lookupError) Error() string { return e.message }
+
+func (e *lookupError) Unwrap() []error { return e.kinds }
+
+// truncate returns the start of s, at most n bytes, without splitting a rune.
+// When it cuts s, the result is a copy, because a substring keeps all of s in
+// memory.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	// In valid UTF-8, a rune starts at most three bytes back.
+	for range utf8.UTFMax - 1 {
+		if utf8.RuneStart(s[n]) {
+			break
+		}
+		n--
+	}
+	return strings.Clone(s[:n])
+}
 
 // FetcherOptions configures a Fetcher.
 type FetcherOptions struct {
@@ -322,6 +384,7 @@ func (f *Fetcher) refresh(ctx context.Context, key string, lookup Lookup) (resol
 	}
 
 	if err != nil {
+		err = newLookupError(err)
 		e.failures++
 		e.lastFailure = err
 		e.retryAfter = now.Add(f.backoff(e.failures, res.retryAfter))
@@ -332,6 +395,8 @@ func (f *Fetcher) refresh(ctx context.Context, key string, lookup Lookup) (resol
 	}
 
 	if !res.notModified {
+		// The key errors quote the directory, and no caller reads them.
+		res.dir.Invalid = nil
 		e.dir = res.dir
 		e.source = fetched
 		e.etag = res.etag
@@ -443,7 +508,7 @@ func (f *Fetcher) fetch(ctx context.Context, identifier *url.URL, etag, lastModi
 	if wellKnown {
 		mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if err != nil || mt != MediaTypeDirectory {
-			return result, fmt.Errorf("%w: %s: content type %q", ErrNotADirectory, identifier, resp.Header.Get("Content-Type"))
+			return result, fmt.Errorf("%w: %s: content type %q", ErrNotADirectory, identifier, truncate(resp.Header.Get("Content-Type"), maxQuotedLength))
 		}
 	}
 
@@ -467,10 +532,20 @@ func (f *Fetcher) fetch(ctx context.Context, identifier *url.URL, etag, lastModi
 	}
 
 	result.dir = dir
-	result.etag = resp.Header.Get("ETag")
-	result.lastModified = resp.Header.Get("Last-Modified")
+	result.etag = validator(resp.Header, "ETag")
+	result.lastModified = validator(resp.Header, "Last-Modified")
 	result.ttl = f.ttl(resp.Header)
 	return result, nil
+}
+
+// validator returns the value of the header name, or "" when it is too long to
+// keep. A directory without validators is downloaded again in full.
+func validator(h http.Header, name string) string {
+	v := h.Get(name)
+	if len(v) > maxValidatorLength {
+		return ""
+	}
+	return v
 }
 
 // acceptJWKSet is the Accept header of a fetch away from the well-known URI.
