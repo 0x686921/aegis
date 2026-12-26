@@ -459,6 +459,112 @@ func TestFetcherNegativeCache(t *testing.T) {
 	}
 }
 
+func TestFetcherCached(t *testing.T) {
+	t.Parallel()
+
+	good := mustDirectoryHandler(t, mustGenerate(t, "ed25519"))
+	srv := newTestDirectoryServer(t, good)
+	var now atomic.Pointer[time.Time]
+	start := time.Now()
+	now.Store(&start)
+	advance := func(d time.Duration) {
+		n := now.Load().Add(d)
+		now.Store(&n)
+	}
+
+	id := srv.identifier(t)
+	f := fetcherFor(t, srv, FetcherOptions{AllowedHosts: []string{id.Host}}, &now)
+	at := func(rawURL string) Lookup {
+		t.Helper()
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Lookup{URLs: []*url.URL{u}}
+	}
+	directory, failing := at(id.String()), at(srv.srv.URL+"/failing")
+	download := func(lookup Lookup, h http.Handler) {
+		srv.set(h)
+		_, _, _ = f.Resolve(context.Background(), lookup)
+	}
+
+	for _, step := range []struct {
+		name   string
+		before func()
+		lookup Lookup
+		dir    bool
+		final  bool
+		err    error
+	}{
+		{name: "nothing cached", lookup: directory},
+		{name: "not https", lookup: at("http://" + id.Host), final: true, err: ErrFetchRefused},
+		{name: "host not allowed", lookup: at("https://bot.test"), final: true, err: ErrFetchRefused},
+		{
+			name:   "fresh directory",
+			before: func() { download(directory, good) },
+			lookup: directory, dir: true, final: true,
+		},
+		{
+			name:   "stale directory",
+			before: func() { advance(2 * time.Hour) },
+			lookup: directory, dir: true,
+		},
+		{
+			name:   "stale directory waiting after a failure",
+			before: func() { download(directory, status(http.StatusInternalServerError)) },
+			lookup: directory, dir: true, final: true,
+		},
+		{
+			name:   "stale directory after that wait",
+			before: func() { advance(MaxNegativeTTL + time.Second) },
+			lookup: directory, dir: true,
+		},
+		{
+			name:   "no directory and waiting after a failure",
+			before: func() { download(failing, status(http.StatusInternalServerError)) },
+			lookup: failing, final: true, err: ErrFetchFailed,
+		},
+		{
+			name:   "no directory after that wait",
+			before: func() { advance(MaxNegativeTTL + time.Second) },
+			lookup: failing,
+		},
+	} {
+		if step.before != nil {
+			step.before()
+		}
+		srv.set(good)
+		hits := srv.hits.Load()
+		dir, identifier, final, err := f.Cached(step.lookup)
+		if (dir != nil) != step.dir || (identifier != nil) != step.dir {
+			t.Errorf("%s: want a directory and identifier: %t, got %v and %v", step.name, step.dir, dir, identifier)
+		}
+		if identifier != nil && identifier.String() != id.String() {
+			t.Errorf("%s: want identifier %s, got %s", step.name, id, identifier)
+		}
+		if final != step.final {
+			t.Errorf("%s: want final %t, got %t", step.name, step.final, final)
+		}
+		if !errors.Is(err, step.err) {
+			t.Errorf("%s: want %v, got %v", step.name, step.err, err)
+		}
+		if !step.final {
+			if got := srv.hits.Load(); got != hits {
+				t.Errorf("%s: want no download, got %d", step.name, got-hits)
+			}
+			continue
+		}
+
+		resolvedDir, _, resolvedErr := f.Resolve(context.Background(), step.lookup)
+		if resolvedDir != dir || fmt.Sprint(resolvedErr) != fmt.Sprint(err) {
+			t.Errorf("%s: Resolve returned %v and %v, Cached %v and %v", step.name, resolvedDir, resolvedErr, dir, err)
+		}
+		if got := srv.hits.Load(); got != hits {
+			t.Errorf("%s: want no download, got %d", step.name, got-hits)
+		}
+	}
+}
+
 func TestFetcherFailures(t *testing.T) {
 	t.Parallel()
 
