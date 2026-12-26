@@ -17,6 +17,8 @@ section for that version. Merging the pull request tags the release.
 
 - A signed request whose `Signature-Agent` holds a URL longer than 2048 bytes, or one whose host is longer than 253 bytes, now gets `invalid` with reason `malformed`, which `enforce` and `require` block with `400`; a longer URL used to verify. The agent has to name its key directory with a shorter URL.
 - Aegis now ignores an RSA key with more than 8192 bits in a key directory, so a signature made with it gets `unverified` with reason `key_unknown`, which only `require` blocks, with a challenge; it used to verify where `algorithms` lists `rsa-pss-sha512`. The agent has to sign with a key of 2048 to 8192 bits.
+- A `nonce_store` module now gets the SHA-256 digest of each nonce, always 64 lowercase hex characters; it used to get the nonce as the agent sent it. Neither version recognises the nonces that the other recorded in a shared store, so both while instances of both versions run and after every instance is upgraded, a replay of a request that the other version verified gets `verified` once, until that signature's `expires` plus `clock_skew`.
+- When Aegis remembers `max_nonces` nonces, each new one now makes it forget the soonest-expiring nonce of the host with the most nonces, counting all key directory URLs on one host name together, whatever their port; it used to count each URL on its own. Agents on one host now share that count.
 
 ### Deprecated
 
