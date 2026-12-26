@@ -5,6 +5,8 @@ package wba
 import (
 	"container/heap"
 	"context"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,8 +20,8 @@ const DefaultNonceStoreSize = 1 << 16
 // CheckAndRecord must atomically check whether nonce has been seen in scope
 // and, if not, record it until the given time. It returns true when the
 // nonce is fresh. The verifier passes the agent's identifier, or its keyid
-// for static keys, as scope, so one agent's nonces cannot collide with or
-// crowd out another's.
+// for static keys, as scope, so one agent's nonces cannot collide with
+// another's.
 //
 // If CheckAndRecord returns an error, the verifier treats the signature as
 // unverified: without nonce state it cannot say whether the request is a
@@ -31,34 +33,47 @@ type NonceStore interface {
 // MemoryNonceStore is an in-process NonceStore with a fixed capacity.
 // Entries are forgotten once their signature expires.
 //
-// When the store is full, it evicts the soonest-expiring nonce of the scope
-// holding the most entries instead of refusing new ones. A flood of signed
-// requests, which anyone with their own key directory can produce, then
-// weakens replay protection for the heaviest scope, usually the flooder,
-// rather than making every agent unverifiable. Evicted reports how often
-// this happens.
+// When the store is full, it evicts the soonest-expiring nonce of the group
+// holding the most entries instead of refusing new ones. The scopes on one
+// host name form one group, so the host with the most nonces loses its own
+// first, under however many URLs its agents sign, and every agent stays
+// verifiable. Agents on many hosts can still evict the nonces of another
+// host. Evicted reports how often the store evicts.
 type MemoryNonceStore struct {
 	mu      sync.Mutex
 	max     int
 	now     func() time.Time
 	entries map[nonceKey]time.Time
-	scopes  map[string]*nonceScope
+	groups  map[string]*nonceGroup
 	expiry  nonceHeap // every entry by expiry; stale items are skipped
 
-	// byCount[n] is the set of scopes holding n entries, and maxCount is
+	// byCount[n] is the set of groups holding n entries, and maxCount is
 	// the largest n with a non-empty set. Together they find the largest
-	// scope in constant time.
+	// group in constant time.
 	byCount  map[int]map[string]struct{}
 	maxCount int
 
 	evicted atomic.Uint64
 }
 
-type nonceKey struct{ scope, nonce string }
+// nonceKey identifies an entry. group is always groupOf(scope), kept so that
+// removing the entry does not parse scope again.
+type nonceKey struct{ group, scope, nonce string }
 
-type nonceScope struct {
+type nonceGroup struct {
 	count int
-	queue nonceHeap // this scope's entries by expiry; stale items are skipped
+	queue nonceHeap // this group's entries by expiry; stale items are skipped
+}
+
+// groupOf returns the group that scope counts in, which is the lowercase host
+// name of its URL without the port. A scope that is not a URL with a host is
+// its own group.
+func groupOf(scope string) string {
+	u, err := url.Parse(scope)
+	if err != nil || u.Hostname() == "" {
+		return scope
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 // NewMemoryNonceStore creates a MemoryNonceStore holding at most size
@@ -71,19 +86,20 @@ func NewMemoryNonceStore(size int) *MemoryNonceStore {
 		max:     size,
 		now:     time.Now,
 		entries: make(map[nonceKey]time.Time),
-		scopes:  make(map[string]*nonceScope),
+		groups:  make(map[string]*nonceGroup),
 		byCount: make(map[int]map[string]struct{}),
 	}
 }
 
 func (s *MemoryNonceStore) CheckAndRecord(_ context.Context, scope, nonce string, until time.Time) (bool, error) {
+	key := nonceKey{groupOf(scope), scope, nonce}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
 	s.expire(now)
 
-	key := nonceKey{scope, nonce}
 	if _, ok := s.entries[key]; ok {
 		return false, nil
 	}
@@ -113,16 +129,16 @@ func (s *MemoryNonceStore) Evicted() uint64 { return s.evicted.Load() }
 func (s *MemoryNonceStore) add(key nonceKey, until time.Time) {
 	s.entries[key] = until
 
-	sc, ok := s.scopes[key.scope]
+	g, ok := s.groups[key.group]
 	if !ok {
-		sc = &nonceScope{}
-		s.scopes[key.scope] = sc
+		g = &nonceGroup{}
+		s.groups[key.group] = g
 	}
-	s.setCount(key.scope, sc.count, sc.count+1)
-	sc.count++
+	s.setCount(key.group, g.count, g.count+1)
+	g.count++
 
 	e := nonceEntry{key: key, until: until}
-	heap.Push(&sc.queue, e)
+	heap.Push(&g.queue, e)
 	heap.Push(&s.expiry, e)
 
 	// Evicted entries stay in the expiry heap until they expire. Under a
@@ -137,13 +153,13 @@ func (s *MemoryNonceStore) add(key nonceKey, until time.Time) {
 	}
 }
 
-// heapSizes reports the expiry heap length and the total of all scope
+// heapSizes reports the expiry heap length and the total of all group
 // queue lengths, for tests.
 func (s *MemoryNonceStore) heapSizes() (expiry, queues int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, sc := range s.scopes {
-		queues += sc.queue.Len()
+	for _, g := range s.groups {
+		queues += g.queue.Len()
 	}
 	return s.expiry.Len(), queues
 }
@@ -151,14 +167,14 @@ func (s *MemoryNonceStore) heapSizes() (expiry, queues int) {
 func (s *MemoryNonceStore) remove(key nonceKey) {
 	delete(s.entries, key)
 
-	sc := s.scopes[key.scope]
-	s.setCount(key.scope, sc.count, sc.count-1)
-	sc.count--
-	if sc.count == 0 {
-		delete(s.scopes, key.scope)
+	g := s.groups[key.group]
+	s.setCount(key.group, g.count, g.count-1)
+	g.count--
+	if g.count == 0 {
+		delete(s.groups, key.group)
 		return
 	}
-	s.dropStale(sc)
+	s.dropStale(g)
 }
 
 // live reports whether e still describes a stored entry.
@@ -167,11 +183,11 @@ func (s *MemoryNonceStore) live(e nonceEntry) bool {
 	return ok && until.Equal(e.until)
 }
 
-// dropStale pops removed entries off the front of a scope's queue so the
+// dropStale pops removed entries off the front of a group's queue so the
 // queue does not grow without bound.
-func (s *MemoryNonceStore) dropStale(sc *nonceScope) {
-	for sc.queue.Len() > 0 && !s.live(sc.queue[0]) {
-		heap.Pop(&sc.queue)
+func (s *MemoryNonceStore) dropStale(g *nonceGroup) {
+	for g.queue.Len() > 0 && !s.live(g.queue[0]) {
+		heap.Pop(&g.queue)
 	}
 }
 
@@ -185,19 +201,19 @@ func (s *MemoryNonceStore) expire(now time.Time) {
 }
 
 func (s *MemoryNonceStore) evictFromLargest() {
-	for scope := range s.byCount[s.maxCount] {
-		sc := s.scopes[scope]
-		s.dropStale(sc)
-		e := heap.Pop(&sc.queue).(nonceEntry)
+	for group := range s.byCount[s.maxCount] {
+		g := s.groups[group]
+		s.dropStale(g)
+		e := heap.Pop(&g.queue).(nonceEntry)
 		s.remove(e.key)
 		s.evicted.Add(1)
 		return
 	}
 }
 
-func (s *MemoryNonceStore) setCount(scope string, from, to int) {
+func (s *MemoryNonceStore) setCount(group string, from, to int) {
 	if from > 0 {
-		delete(s.byCount[from], scope)
+		delete(s.byCount[from], group)
 		if len(s.byCount[from]) == 0 {
 			delete(s.byCount, from)
 		}
@@ -208,7 +224,7 @@ func (s *MemoryNonceStore) setCount(scope string, from, to int) {
 			set = make(map[string]struct{})
 			s.byCount[to] = set
 		}
-		set[scope] = struct{}{}
+		set[group] = struct{}{}
 	}
 
 	if to > s.maxCount {
