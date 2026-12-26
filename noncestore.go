@@ -17,10 +17,11 @@ import (
 //
 // CheckAndRecord must check and record atomically, and return true when nonce
 // is fresh in scope. scope is the agent's key directory URL, or "keyid:" and
-// the keyid for static keys. until is the signature's expires plus clock_skew,
-// after which the nonce may be forgotten. ctx carries the nonce_store_timeout
-// deadline, and CheckAndRecord must return once ctx is done. Aegis calls it
-// concurrently.
+// the keyid for static keys. nonce is the SHA-256 digest of the signature's
+// nonce in lowercase hex, always 64 characters. until is the signature's
+// expires plus clock_skew, after which the nonce may be forgotten. ctx carries
+// the nonce_store_timeout deadline, and CheckAndRecord must return once ctx is
+// done. Aegis calls it concurrently.
 //
 // CheckAndRecord returns an error only when the store cannot answer. Every
 // error makes the request unverified, with reason nonce_store, and counts as
