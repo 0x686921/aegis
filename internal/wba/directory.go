@@ -29,7 +29,8 @@ type Key struct {
 	// 9964). A signature's keyid parameter must match it.
 	ID string
 
-	// JWK is the public key.
+	// JWK is the public key. It holds only the key material, without the other
+	// members of the JWK it came from, such as kid and x5c.
 	JWK jwk.Key
 
 	// NotBefore and Expires come from the nbf and exp members, and are zero
@@ -45,7 +46,8 @@ type Key struct {
 
 // NewKey validates a public JWK for Web Bot Auth and returns it as a Key
 // with ID set to its thumbprint. It rejects private and symmetric keys and
-// key types or sizes this package cannot verify. KeyResolver
+// key types or sizes this package cannot verify. Members of k that are not key
+// material are dropped, so a cached Key does not hold them. KeyResolver
 // implementations should build Directory keys with it.
 func NewKey(k jwk.Key) (Key, error) {
 	if k == nil {
@@ -70,12 +72,16 @@ func NewKey(k jwk.Key) (Key, error) {
 		return Key{}, fmt.Errorf("%w: %w", ErrInvalidKey, err)
 	}
 
-	id, err := Thumbprint(k)
+	material, err := jwk.Import[jwk.Key](raw)
+	if err != nil {
+		return Key{}, fmt.Errorf("%w: %w", ErrInvalidKey, err)
+	}
+	id, err := Thumbprint(material)
 	if err != nil {
 		return Key{}, err
 	}
 
-	return Key{ID: id, JWK: k, newVerifier: newV, alg: alg}, nil
+	return Key{ID: id, JWK: material, newVerifier: newV, alg: alg}, nil
 }
 
 // isPrivate reports whether k carries private key material.
