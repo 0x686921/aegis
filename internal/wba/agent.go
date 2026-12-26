@@ -167,11 +167,25 @@ func newAgentMember(key, value string, legacy bool) (AgentMember, error) {
 	return m, nil
 }
 
+const (
+	// maxAgentValueBytes is the longest Signature-Agent value accepted.
+	maxAgentValueBytes = 2048
+
+	// maxAgentHostBytes is the length of the longest name DNS can hold,
+	// written without the final dot.
+	maxAgentHostBytes = 253
+)
+
 // discoveryURL checks value as Cloudflare's web-bot-auth crate 0.9.0 does
-// (validate_discovery_uri). The host is read from the raw text before URL
-// parsing can repair it. It returns value parsed, with the host lowercased and
-// the default port dropped.
+// (validate_discovery_uri), and also limits the length of the value and of its
+// host. The host is read from the raw text before URL parsing can repair it. It
+// returns value parsed, with the host lowercased and the default port dropped.
 func discoveryURL(value string) (*url.URL, error) {
+	// The errors for both lengths leave the value out to stay short.
+	if len(value) > maxAgentValueBytes {
+		return nil, fmt.Errorf("%w: value is %d bytes, limit is %d", ErrMalformedSignatureAgent, len(value), maxAgentValueBytes)
+	}
+
 	scheme, rest, _ := strings.Cut(value, ":")
 	if !strings.EqualFold(scheme, "https") {
 		return nil, fmt.Errorf("%w: %q does not use https", ErrMalformedSignatureAgent, value)
@@ -191,6 +205,9 @@ func discoveryURL(value string) (*url.URL, error) {
 	// Host is not empty for an authority that is only a port, such as :443.
 	if u.Hostname() == "" {
 		return nil, fmt.Errorf("%w: %q names no host", ErrMalformedSignatureAgent, value)
+	}
+	if n := len(u.Hostname()); n > maxAgentHostBytes {
+		return nil, fmt.Errorf("%w: host is %d bytes, limit is %d", ErrMalformedSignatureAgent, n, maxAgentHostBytes)
 	}
 	u.Host = strings.ToLower(strings.TrimSuffix(u.Host, ":443"))
 	return u, nil
