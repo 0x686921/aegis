@@ -19,6 +19,8 @@ section for that version. Merging the pull request tags the release.
 
 ### Fixed
 
+- Aegis now keeps at most 64 MiB of key directories in its cache, also when `max_cache_entries` allows more, and drops the largest ones first; it used to limit only their number, so key directories with many large keys could take gigabytes of memory. A dropped key directory is downloaded again when a signed request names it.
+
 ## [0.3.2] - 2026-12-26
 
 ### Changed
