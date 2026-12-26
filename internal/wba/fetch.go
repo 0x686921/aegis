@@ -279,35 +279,11 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 // replaces it, even if keys disappear. In a full cache, a new failed lookup
 // takes the place of another failed lookup when there is one.
 func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.URL, error) {
-	for _, u := range lookup.URLs {
-		if u.Scheme != "https" {
-			return nil, nil, fmt.Errorf("%w: %s is not https", ErrFetchRefused, u)
-		}
-		if len(f.opts.AllowedHosts) != 0 && !slices.Contains(f.opts.AllowedHosts, u.Host) {
-			return nil, nil, fmt.Errorf("%w: host %s is not allowed", ErrFetchRefused, u.Host)
-		}
+	if dir, identifier, final, err := f.Cached(lookup); final {
+		return dir, identifier, err
 	}
 
 	key := lookup.Key()
-	now := f.opts.Now()
-
-	f.mu.Lock()
-	e := f.cache[key]
-	switch {
-	case e != nil && e.dir != nil && now.Before(e.freshUntil):
-		dir, source := e.dir, e.source
-		f.mu.Unlock()
-		return dir, IdentifierOf(source), nil
-	case e != nil && now.Before(e.retryAfter):
-		dir, source, err := e.dir, e.source, e.lastFailure
-		f.mu.Unlock()
-		if dir != nil {
-			return dir, IdentifierOf(source), nil
-		}
-		return nil, nil, err
-	}
-	f.mu.Unlock()
-
 	// Detach from the caller's cancellation: other callers may be waiting
 	// on this fetch. f.opts.Timeout still bounds it.
 	ch := f.group.DoChan(key, func() (any, error) {
@@ -324,6 +300,40 @@ func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.
 		// The fetch keeps running for other callers and fills the cache.
 		return nil, nil, fmt.Errorf("%w: %w", ErrFetchFailed, ctx.Err())
 	}
+}
+
+// Cached returns what the cache holds for lookup, without a download. It is
+// the key directory, also a stale one, with its identifier, or the error when
+// the lookup is refused or waits after a failure. With nothing cached, all of
+// them are nil. final reports whether Resolve would return the same without a
+// download.
+func (f *Fetcher) Cached(lookup Lookup) (dir *Directory, identifier *url.URL, final bool, err error) {
+	for _, u := range lookup.URLs {
+		if u.Scheme != "https" {
+			return nil, nil, true, fmt.Errorf("%w: %s is not https", ErrFetchRefused, u)
+		}
+		if len(f.opts.AllowedHosts) != 0 && !slices.Contains(f.opts.AllowedHosts, u.Host) {
+			return nil, nil, true, fmt.Errorf("%w: host %s is not allowed", ErrFetchRefused, u.Host)
+		}
+	}
+
+	key := lookup.Key()
+	now := f.opts.Now()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.cache[key]
+	if e == nil {
+		return nil, nil, false, nil
+	}
+	waiting := now.Before(e.retryAfter)
+	if e.dir != nil {
+		return e.dir, IdentifierOf(e.source), waiting || now.Before(e.freshUntil), nil
+	}
+	if waiting {
+		return nil, nil, true, e.lastFailure
+	}
+	return nil, nil, false, nil
 }
 
 // resolved is a directory that a lookup found, with its identifier.
