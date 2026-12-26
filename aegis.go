@@ -69,9 +69,9 @@ type Handler struct {
 
 	// The request header that tells upstreams which agent sent a verified
 	// request, set to the agent's key directory URL. Any copy a client sends,
-	// also one whose name differs only in case, '-', '_' or '.', which CGI
-	// upstreams read as the same header, is removed from every request,
-	// whatever the outcome. When unset, no header is removed or set.
+	// also one whose name differs only in case or in which punctuation it has,
+	// which CGI upstreams can read as the same header, is removed from every
+	// request, whatever the outcome. When unset, no header is removed or set.
 	IdentityHeader string `json:"identity_header,omitempty"`
 
 	// The only hosts whose agents' key directories are downloaded, each as
@@ -547,8 +547,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	// so it is removed before anything else, which keeps it off every path
 	// out of this handler, including blocked requests that handle_errors
 	// routes send upstream. A signature that covers it never verifies. CGI
-	// upstreams pass headers whose names differ only in case, '-', '_' or '.'
-	// under one name, so a copy with any such spelling is removed too.
+	// upstreams can pass headers whose names differ only in case or in which
+	// punctuation they have under one name, so a copy with any such spelling is
+	// removed too.
 	if h.IdentityHeader != "" {
 		identity := cgiName(h.IdentityHeader)
 		for name := range r.Header {
@@ -647,14 +648,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	return next.ServeHTTP(w, r)
 }
 
-// cgiName returns the name under which CGI upstreams pass the header named
-// header, without the HTTP_ prefix: Caddy's php_fastcgi upper-cases the name
-// and turns '-' into '_', and PHP also turns '.' into '_'.
+// cgiName returns header's name with its letters in upper case and every
+// character that is not an ASCII letter or digit as '_'. Two headers with the
+// same result can reach a CGI app as one variable. Caddy's php_fastcgi turns
+// '-' into '_', PHP also turns '.' into '_', and lighttpd turns every such
+// character into '_'.
 func cgiName(header string) string {
-	return strings.ToUpper(cgiNameReplacer.Replace(header))
+	return strings.Map(func(c rune) rune {
+		switch {
+		case 'a' <= c && c <= 'z':
+			return c - 'a' + 'A'
+		case 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+			return c
+		}
+		return '_'
+	}, header)
 }
-
-var cgiNameReplacer = strings.NewReplacer("-", "_", ".", "_")
 
 // blockStatus returns the status code with which mode blocks a request that
 // the verifier checked with err, and whether the response is a challenge. A zero
