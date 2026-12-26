@@ -5,6 +5,7 @@ package wba
 import (
 	"context"
 	"crypto"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -37,6 +38,15 @@ const (
 	// signature, so the cost grows with the square of their number. The
 	// largest signature in the protocol draft's examples covers seven.
 	maxComponents = 64
+
+	// maxCoveredBytes is the most bytes that the covered components of a
+	// signature may read together, as componentSize counts them. A value
+	// counts again for each component that reads it.
+	maxCoveredBytes = 64 << 10
+
+	// maxParameters is the most parameters a signature may have, its own and
+	// those of its components together.
+	maxParameters = 128
 )
 
 // Lookup is how the key directory of a Signature-Agent member is found. The
@@ -553,6 +563,104 @@ func zeroSign(v any) any {
 	return v
 }
 
+// checkLimits applies maxParameters and maxCoveredBytes to the signature
+// labelled label.
+func checkLimits(r *http.Request, sigInputs *httpsfv.Dictionary, label string) error {
+	// coveredComponents has already checked that label's member is an inner
+	// list.
+	m, _ := sigInputs.Get(label)
+	list, _ := m.(httpsfv.InnerList)
+	params := len(list.Params.Names())
+	for _, item := range list.Items {
+		params += len(item.Params.Names())
+	}
+	if params > maxParameters {
+		return fmt.Errorf("%w: %d parameters, limit is %d", ErrProfile, params, maxParameters)
+	}
+	size := 0
+	// Components with different names read different parameters of the query,
+	// which add up to one query at most. So the query counts as often as the
+	// name that occurs most.
+	queries, reads := 0, make(map[string]int)
+	for _, item := range list.Items {
+		if item.Value == "@query-param" {
+			v, _ := item.Params.Get("name")
+			name, _ := v.(string)
+			if reads[name]++; reads[name] <= queries {
+				continue
+			}
+			queries++
+		}
+		if size += componentSize(r, item); size > maxCoveredBytes {
+			return fmt.Errorf("%w: components read more than %d bytes", ErrProfile, maxCoveredBytes)
+		}
+	}
+	return nil
+}
+
+// componentSize returns how many bytes of r a covered component counts. The
+// value it adds to the signature base is never longer than that.
+func componentSize(r *http.Request, item httpsfv.Item) int {
+	name, _ := item.Value.(string)
+	// A URL writes some characters of a host as three. Its own host can differ
+	// from the Host header.
+	host := 3 * max(len(r.Host), len(r.URL.Host))
+	switch {
+	case name == "@method":
+		return len(r.Method)
+	case name == "@authority":
+		return host
+	case name == "@query-param":
+		return encodedQuerySize(r.URL.RawQuery)
+	case strings.HasPrefix(name, "@"):
+		n := len(r.Method) + len("https://") + host + len(r.RequestURI)
+		if r.Method == http.MethodConnect {
+			// An extended CONNECT over HTTP/3 has only the authority in
+			// RequestURI and the rest in the URL. Encoding Path and writing
+			// Scheme in lowercase make each up to three times as long.
+			n += 3*(len(r.URL.Scheme)+len(r.URL.Path)) + len(r.URL.Opaque) + len(r.URL.RawQuery)
+		}
+		return n
+	}
+
+	// A component with key counts the whole header, and one with tr counts the
+	// trailer field.
+	n := 0
+	_, binary := item.Params.Get("bs")
+	for _, header := range []http.Header{r.Header, r.Trailer} {
+		for _, line := range header.Values(name) {
+			if binary {
+				n += base64.StdEncoding.EncodedLen(len(line)) + len("::, ")
+			} else {
+				n += len(line) + len(", ")
+			}
+		}
+	}
+	return n
+}
+
+// encodedQuerySize returns the most bytes that the parameters of query can add
+// to the signature base when each is covered once. RFC 9421 Section 2.2.8 has
+// them decoded and encoded again, which writes a byte as itself or as three,
+// and one that is not UTF-8 as the nine of an encoded U+FFFD.
+func encodedQuerySize(query string) int {
+	n := 0
+	for i := range len(query) {
+		switch c := query[i]; {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', strings.IndexByte("*-._", c) >= 0:
+			n++
+		case c >= 0x80:
+			n += 9
+		case c == '%' && i+1 < len(query) && query[i+1] >= '8':
+			// With its two digits, which count one each, this makes nine.
+			n += 7
+		default:
+			n += 3
+		}
+	}
+	return n
+}
+
 // signedMember returns the Signature-Agent member that the signature labelled
 // label covers, and whether a keyed component covers it and with which key.
 // The member is nil when the request has no Signature-Agent.
@@ -614,6 +722,9 @@ func (v *Verifier) verifyOne(r *http.Request, sigInputs *httpsfv.Dictionary, age
 	// Checked before the key is looked up, so such a request fetches nothing.
 	if cov.components > maxComponents {
 		return nil, invalid(label, fmt.Errorf("%w: %d components covered, limit is %d", ErrProfile, cov.components, maxComponents))
+	}
+	if err := checkLimits(r, sigInputs, label); err != nil {
+		return nil, invalid(label, err)
 	}
 
 	key, identifier, verr := v.resolveKey(r.Context(), label, keyID, member, now)
