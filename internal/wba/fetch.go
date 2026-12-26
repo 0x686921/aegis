@@ -211,9 +211,11 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 // fresh, and the identifier of the URL it came from. The whole lookup is
 // cached under its Key.
 //
-// A failed lookup never evicts a cached directory (protocol draft Section
-// 6.10). The last good directory keeps being returned until a lookup
-// succeeds. A successful lookup always replaces it, even if keys disappear.
+// A failed lookup never replaces the directory cached under its own key
+// (protocol draft Section 6.10). The last good directory keeps being returned
+// until a lookup succeeds or a full cache evicts it. A successful lookup always
+// replaces it, even if keys disappear. In a full cache, a new failed lookup
+// takes the place of another failed lookup when there is one.
 func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.URL, error) {
 	for _, u := range lookup.URLs {
 		if u.Scheme != "https" {
@@ -353,22 +355,26 @@ func (f *Fetcher) backoff(failures int, retryAfter time.Duration) time.Duration 
 	return min(d, MaxNegativeTTL)
 }
 
-// evictLocked makes room for a new cache entry, preferring entries that
-// are stale and not backing off.
+// evictLocked makes room for a new cache entry. It prefers entries without a
+// directory, then entries that are stale and not backing off.
 func (f *Fetcher) evictLocked(now time.Time) {
 	if len(f.cache) < f.opts.MaxCacheEntries {
 		return
 	}
+	var victim string
+	// stale reports whether victim is stale and not backing off.
+	var stale bool
 	for k, e := range f.cache {
-		if now.After(e.freshUntil) && now.After(e.retryAfter) {
-			delete(f.cache, k)
-			return
+		if e.dir == nil {
+			victim = k
+			break
+		}
+		if !stale {
+			victim = k
+			stale = now.After(e.freshUntil) && now.After(e.retryAfter)
 		}
 	}
-	for k := range f.cache {
-		delete(f.cache, k)
-		return
-	}
+	delete(f.cache, victim)
 }
 
 type fetchResult struct {
