@@ -15,6 +15,8 @@ section for that version. Merging the pull request tags the release.
 
 ### Changed
 
+- A signature that has more than 128 parameters, or whose covered components read more than 64 KiB in total, no longer verifies. It gets `invalid` with reason `profile`, which `enforce` and `require` block with `403`. The agent has to cover fewer or shorter values, or send fewer parameters.
+
 ### Deprecated
 
 ### Fixed
