@@ -15,9 +15,14 @@ section for that version. Merging the pull request tags the release.
 
 ### Changed
 
+- A signed request whose `Signature-Agent` holds a URL longer than 2048 bytes, or one whose host is longer than 253 bytes, now gets `invalid` with reason `malformed`, which `enforce` and `require` block with `400`; a longer URL used to verify. The agent has to name its key directory with a shorter URL.
+- Aegis now ignores an RSA key with more than 8192 bits in a key directory, so a signature made with it gets `unverified` with reason `key_unknown`, which only `require` blocks, with a challenge; it used to verify where `algorithms` lists `rsa-pss-sha512`. The agent has to sign with a key of 2048 to 8192 bits.
+
 ### Deprecated
 
 ### Fixed
+
+- Aegis now keeps only the key material of a key directory in its cache; it used to keep every other member of each key too, such as a certificate chain in `x5c`, which took memory for nothing.
 
 ## [0.3.1] - 2026-12-23
 
