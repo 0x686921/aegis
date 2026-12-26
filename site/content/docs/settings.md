@@ -48,7 +48,7 @@ web_bot_auth {
 | `ttl` | how long a downloaded key directory stays fresh when its response sets no cache lifetime | `1h`; a response with `no-store` or `no-cache` stays fresh for `min_ttl` |
 | `min_ttl`, `max_ttl` | the shortest and longest time a downloaded key directory stays fresh, whatever its response or `ttl` says | `1m`, `24h` |
 | `negative_ttl` | the base of the wait after a failed download before the next one | `30s`: the first failure waits 15s to 30s, each further failure doubles the wait, a `Retry-After` raises it, and it never exceeds 5m |
-| `max_cache_entries` | the most key directories cached at once, counting those whose download failed | `10000` |
+| `max_cache_entries` | the most key directories cached at once, counting those whose download failed; Aegis also keeps at most 64 MiB of them | `10000` |
 | `max_concurrent_fetches` | the most key directory downloads in flight at once, across all agents; one host name, whatever the port, gets at most a quarter of them, rounded down, and at least one | `64`, so `16` per host name |
 | `max_validity` | the longest time from `created` to `expires` accepted in a signature | `24h` |
 | `clock_skew` | the tolerance applied to `created` and `expires` | `1m` |
@@ -126,7 +126,14 @@ value carries. One host can therefore receive as many downloads as distinct
 URLs are named on it. In all, at most `max_concurrent_fetches` downloads run
 at once and at most `max_cache_entries` values are cached; when the cache is
 full, each new value pushes out another, preferring one whose downloads have
-only failed, then one that is stale and not waiting after a failure.
+only failed, then one that is stale and not waiting after a failure. Each
+cache also holds at most 64 MiB, by an estimate of what each key directory takes
+in memory. Caddy's memory can grow by about twice that, because Go frees memory
+with a delay. When a new key directory goes over the limit, Aegis drops the
+largest ones first, so agents with many or large keys push out each other. An
+agent with one Ed25519 key counts as about 2 KiB, and one with 32 ML-DSA-44 keys
+as about 185 KiB. No setting changes this limit, and a dropped key directory is
+downloaded again when a signed request names it.
 `allowed_hosts` is the setting that limits which hosts Aegis contacts.
 
 `allowed_hosts` limits discovery to the listed hosts. A correctly signed
