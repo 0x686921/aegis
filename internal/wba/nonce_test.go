@@ -5,6 +5,8 @@ package wba
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,6 +56,9 @@ func TestMemoryNonceStore(t *testing.T) {
 	mustCheck(t, s, "agent", "a", later(time.Minute), true)
 	if s.Len() != 1 {
 		t.Fatalf("want 1 nonce after expiry, got %d", s.Len())
+	}
+	if len(s.groups) != 1 {
+		t.Errorf("want 1 group after expiry, got %d", len(s.groups))
 	}
 	if s.Evicted() != 0 {
 		t.Errorf("want no evictions, got %d", s.Evicted())
@@ -167,6 +172,70 @@ func TestMemoryNonceStoreChecksFullScope(t *testing.T) {
 	}
 }
 
+// A scope and a nonce that join to the same text are still two pairs.
+func TestMemoryNonceStoreSeparatesScopeAndNonce(t *testing.T) {
+	t.Parallel()
+
+	s, now := testNonceStore(4)
+	until := now.Add(time.Hour)
+	mustCheck(t, s, "ab", "c", until, true)
+	mustCheck(t, s, "a", "bc", until, true)
+	mustCheck(t, s, "ab", "c", until, false)
+	mustCheck(t, s, "a", "bc", until, false)
+}
+
+// A long scope must take no more memory than a short one, also when each nonce
+// has a host of its own and while evicted nonces wait in the expiry heap. The
+// test is not parallel because it measures the heap of the whole process.
+func TestMemoryNonceStoreMemoryIgnoresScopeLength(t *testing.T) {
+	const size = 1 << 13
+
+	heap := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	// fill returns the heap of a store once it is full, and once it has evicted
+	// as many nonces as it holds.
+	fill := func(t *testing.T, hosts, pathLen int) (full, evicted int64) {
+		before := heap()
+		s, now := testNonceStore(size)
+		path := strings.Repeat("a", pathLen)
+		for i := range 2 * size {
+			scope := fmt.Sprintf("https://%d.example/%s", i%hosts, path)
+			mustCheck(t, s, scope, fmt.Sprint(i), now.Add(time.Hour+time.Duration(i)), true)
+			if i == size-1 {
+				full = heap() - before
+			}
+		}
+		evicted = heap() - before
+		runtime.KeepAlive(s)
+		return full, evicted
+	}
+
+	for _, tc := range []struct {
+		name  string
+		hosts int
+	}{
+		{"one host", 1},
+		{"a host per nonce", 2 * size},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortFull, shortEvicted := fill(t, tc.hosts, 40)
+			longFull, longEvicted := fill(t, tc.hosts, 2048)
+			t.Logf("full: %d and %d bytes, after evictions: %d and %d bytes", shortFull, longFull, shortEvicted, longEvicted)
+			if longFull > shortFull*11/10 {
+				t.Errorf("full store with long scopes takes %d bytes, with short ones %d", longFull, shortFull)
+			}
+			if longEvicted > shortEvicted*11/10 {
+				t.Errorf("store that evicted takes %d bytes with long scopes, with short ones %d", longEvicted, shortEvicted)
+			}
+		})
+	}
+}
+
 // A sustained flood must not grow internal state past the capacity bound.
 func TestMemoryNonceStoreBoundedUnderFlood(t *testing.T) {
 	t.Parallel()
@@ -188,6 +257,38 @@ func TestMemoryNonceStoreBoundedUnderFlood(t *testing.T) {
 	}
 	if s.Len() != size {
 		t.Errorf("want %d live nonces, got %d", size, s.Len())
+	}
+}
+
+// A host that filled the store and then holds one nonce must not keep the
+// memory of a full store.
+func TestMemoryNonceStoreHeapsShrink(t *testing.T) {
+	t.Parallel()
+
+	const (
+		size  = 1 << 10
+		hosts = 16
+	)
+	s, now := testNonceStore(size)
+	for host := range hosts {
+		scope := fmt.Sprintf("https://%d.example/d", host)
+		mustCheck(t, s, scope, "kept", now.Add(24*time.Hour), true)
+		for i := s.Len(); i < size; i++ {
+			mustCheck(t, s, scope, fmt.Sprint(i), now.Add(time.Minute), true)
+		}
+		*now = now.Add(time.Minute)
+		s.expire(*now)
+	}
+
+	if s.Len() != hosts || s.Evicted() != 0 {
+		t.Fatalf("want %d nonces and no evictions, got %d and %d", hosts, s.Len(), s.Evicted())
+	}
+	queues := 0
+	for _, g := range s.groups {
+		queues += cap(g.queue)
+	}
+	if limit := 8 * hosts; cap(s.expiry) > limit || queues > limit {
+		t.Errorf("%d nonces keep room for %d in the expiry heap and %d in the queues, limit is %d", hosts, cap(s.expiry), queues, limit)
 	}
 }
 
