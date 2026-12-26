@@ -5,6 +5,8 @@ package wba
 import (
 	"container/heap"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"net/url"
 	"strings"
 	"sync"
@@ -43,7 +45,7 @@ type MemoryNonceStore struct {
 	mu      sync.Mutex
 	max     int
 	now     func() time.Time
-	entries map[nonceKey]time.Time
+	entries map[nonceKey]nonceValue
 	groups  map[string]*nonceGroup
 	expiry  nonceHeap // every entry by expiry; stale items are skipped
 
@@ -56,11 +58,26 @@ type MemoryNonceStore struct {
 	evicted atomic.Uint64
 }
 
-// nonceKey identifies an entry. group is always groupOf(scope), kept so that
-// removing the entry does not parse scope again.
-type nonceKey struct{ group, scope, nonce string }
+// nonceKey identifies an entry by a digest of its scope and nonce, so that an
+// entry takes the same memory however long they are.
+type nonceKey [sha256.Size]byte
+
+// keyOf returns the key of nonce in scope. The length of scope in front keeps
+// two pairs apart that join to the same text.
+func keyOf(scope, nonce string) nonceKey {
+	b := binary.BigEndian.AppendUint64(nil, uint64(len(scope)))
+	b = append(b, scope...)
+	b = append(b, nonce...)
+	return sha256.Sum256(b)
+}
+
+type nonceValue struct {
+	until time.Time
+	group *nonceGroup
+}
 
 type nonceGroup struct {
+	name  string
 	count int
 	queue nonceHeap // this group's entries by expiry; stale items are skipped
 }
@@ -85,14 +102,14 @@ func NewMemoryNonceStore(size int) *MemoryNonceStore {
 	return &MemoryNonceStore{
 		max:     size,
 		now:     time.Now,
-		entries: make(map[nonceKey]time.Time),
+		entries: make(map[nonceKey]nonceValue),
 		groups:  make(map[string]*nonceGroup),
 		byCount: make(map[int]map[string]struct{}),
 	}
 }
 
 func (s *MemoryNonceStore) CheckAndRecord(_ context.Context, scope, nonce string, until time.Time) (bool, error) {
-	key := nonceKey{groupOf(scope), scope, nonce}
+	key, group := keyOf(scope, nonce), groupOf(scope)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,7 +129,7 @@ func (s *MemoryNonceStore) CheckAndRecord(_ context.Context, scope, nonce string
 		s.evictFromLargest()
 	}
 
-	s.add(key, until)
+	s.add(key, group, until)
 	return true, nil
 }
 
@@ -126,15 +143,16 @@ func (s *MemoryNonceStore) Len() int {
 // Evicted returns how many unexpired nonces were dropped to make room.
 func (s *MemoryNonceStore) Evicted() uint64 { return s.evicted.Load() }
 
-func (s *MemoryNonceStore) add(key nonceKey, until time.Time) {
-	s.entries[key] = until
-
-	g, ok := s.groups[key.group]
+func (s *MemoryNonceStore) add(key nonceKey, group string, until time.Time) {
+	g, ok := s.groups[group]
 	if !ok {
-		g = &nonceGroup{}
-		s.groups[key.group] = g
+		// group can be a part of the scope, and without a copy it would keep
+		// the whole scope in memory.
+		g = &nonceGroup{name: strings.Clone(group)}
+		s.groups[g.name] = g
 	}
-	s.setCount(key.group, g.count, g.count+1)
+	s.entries[key] = nonceValue{until, g}
+	s.setCount(g.name, g.count, g.count+1)
 	g.count++
 
 	e := nonceEntry{key: key, until: until}
@@ -146,8 +164,8 @@ func (s *MemoryNonceStore) add(key nonceKey, until time.Time) {
 	// the live entries now and then; the cost is amortized over max adds.
 	if s.expiry.Len() > 2*s.max {
 		s.expiry = s.expiry[:0]
-		for k, u := range s.entries {
-			s.expiry = append(s.expiry, nonceEntry{key: k, until: u})
+		for k, v := range s.entries {
+			s.expiry = append(s.expiry, nonceEntry{key: k, until: v.until})
 		}
 		heap.Init(&s.expiry)
 	}
@@ -165,13 +183,13 @@ func (s *MemoryNonceStore) heapSizes() (expiry, queues int) {
 }
 
 func (s *MemoryNonceStore) remove(key nonceKey) {
+	g := s.entries[key].group
 	delete(s.entries, key)
 
-	g := s.groups[key.group]
-	s.setCount(key.group, g.count, g.count-1)
+	s.setCount(g.name, g.count, g.count-1)
 	g.count--
 	if g.count == 0 {
-		delete(s.groups, key.group)
+		delete(s.groups, g.name)
 		return
 	}
 	s.dropStale(g)
@@ -179,8 +197,8 @@ func (s *MemoryNonceStore) remove(key nonceKey) {
 
 // live reports whether e still describes a stored entry.
 func (s *MemoryNonceStore) live(e nonceEntry) bool {
-	until, ok := s.entries[e.key]
-	return ok && until.Equal(e.until)
+	v, ok := s.entries[e.key]
+	return ok && v.until.Equal(e.until)
 }
 
 // dropStale pops removed entries off the front of a group's queue so the
@@ -250,5 +268,10 @@ func (h *nonceHeap) Pop() any {
 	old := *h
 	e := old[len(old)-1]
 	*h = old[:len(old)-1]
+	// A heap that got much shorter moves to a smaller slice, which frees the
+	// rest. Halving at a quarter leaves many calls between two moves.
+	if len(*h) < cap(old)/4 {
+		*h = append(make(nonceHeap, 0, cap(old)/2), *h...)
+	}
 	return e
 }
