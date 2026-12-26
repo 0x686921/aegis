@@ -186,7 +186,10 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 		// per key, which for many RSA keys exceeds 16 KiB.
 		MaxResponseHeaderBytes: 64 << 10,
 		ForceAttemptHTTP2:      true,
-		IdleConnTimeout:        90 * time.Second,
+		// A limit on idle connections does not close HTTP/2 connections, and
+		// a directory is rarely fetched twice within the time a connection
+		// would stay idle.
+		DisableKeepAlives: true,
 	}
 
 	return &Fetcher{
