@@ -121,7 +121,8 @@ type Directory struct {
 
 	// Invalid holds one error per key that was dropped while parsing. The
 	// protocol draft says verifiers should reject malformed entries, so one
-	// bad key does not reject the whole directory.
+	// bad key does not reject the whole directory. A directory from a Fetcher
+	// has none of them.
 	Invalid []error
 }
 
@@ -179,7 +180,7 @@ func parseDirectoryKey(raw json.RawMessage, opts DirectoryOptions, wellKnown boo
 		return Key{}, fmt.Errorf("%w: %w", ErrInvalidKey, err)
 	}
 	if meta.Use != nil && *meta.Use != string(jwk.ForSignature) {
-		return Key{}, fmt.Errorf("%w: use is %q, not %q", ErrInvalidKey, *meta.Use, jwk.ForSignature)
+		return Key{}, fmt.Errorf("%w: use is %q, not %q", ErrInvalidKey, truncate(*meta.Use, maxQuotedLength), jwk.ForSignature)
 	}
 
 	k, err := jwk.ParseKey(raw)
@@ -196,7 +197,7 @@ func parseDirectoryKey(raw json.RawMessage, opts DirectoryOptions, wellKnown boo
 	// Protocol draft Section 5.5: a kid in a well-known directory MUST be the
 	// thumbprint.
 	if wellKnown && meta.Kid != nil && *meta.Kid != id {
-		return Key{}, fmt.Errorf("%w: kid %q is not the key thumbprint %q", ErrInvalidKey, *meta.Kid, id)
+		return Key{}, fmt.Errorf("%w: kid %q is not the key thumbprint %q", ErrInvalidKey, truncate(*meta.Kid, maxQuotedLength), id)
 	}
 
 	if !opts.AllowTestKeys && IsTestKey(id) {
