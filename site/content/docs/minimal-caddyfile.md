@@ -39,7 +39,7 @@ server in front of Caddy that ends HTTPS, see
 [Caddy behind another HTTPS server](../behind-another-https-server/).
 
 Aegis verifies signatures made with these keys: Ed25519, ML-DSA-44, RSA-PSS
-SHA-512 with at least 2048 bits, ECDSA P-256 and ECDSA P-384. By default it
+SHA-512 with 2048 to 8192 bits, ECDSA P-256 and ECDSA P-384. By default it
 accepts only ML-DSA-44 and Ed25519, as Cloudflare's `web-bot-auth` crate
 does; the others need [`algorithms`](../signatures-and-algorithms/). An ML-DSA-44
 key is a JWK with `"kty":"AKP"` and `"alg":"ML-DSA-44"`. Aegis ignores any

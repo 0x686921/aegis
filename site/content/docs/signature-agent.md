@@ -44,6 +44,8 @@ that covers it gets `unverified` with reason `key_unknown`. So does a URL with
 a user name or a fragment, and the single-string form covered as
 `"signature-agent";key=...`. A header that does not parse, is empty, has a
 member that is not a String, or has a member without a parameter that is not
-an `https` URL with a host gets `invalid` with reason `malformed`.
+an `https` URL with a host gets `invalid` with reason `malformed`. So does a
+header with a member without a parameter whose URL is longer than 2048 bytes
+or whose host is longer than 253 bytes.
 
 What each value costs in downloads is under [Settings](../settings/).
