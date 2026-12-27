@@ -71,7 +71,8 @@ A stale key directory is downloaded again when a signed request names it.
 While those downloads fail or cannot start, Aegis keeps using the stale
 directory, so `max_ttl` does not limit how long a key keeps verifying.
 
-Aegis remembers up to `max_cache_entries` agents, and a signed request that
+Aegis remembers up to `max_cache_entries` agents, or fewer when they reach the
+64 MiB limit described below, and a signed request that
 names one whose key directory is fresh, or one that waits after a failed
 download, is answered from the cache. A request that needs a download, such as
 one that names a new agent or one whose key directory is stale, waits while
@@ -128,12 +129,14 @@ at once and at most `max_cache_entries` values are cached; when the cache is
 full, each new value pushes out another, preferring one whose downloads have
 only failed, then one that is stale and not waiting after a failure. Each
 cache also holds at most 64 MiB, by an estimate of what each key directory takes
-in memory. Caddy's memory can grow by about twice that, because Go frees memory
-with a delay. When a new key directory goes over the limit, Aegis drops the
-largest ones first, so agents with many or large keys push out each other. An
+in memory. Caddy's memory can grow by more than twice that, because Go frees
+memory with a delay. When the cache goes over the limit, Aegis first drops values
+whose downloads have only failed, then the largest key directories, so agents
+with many or large keys push out each other. An
 agent with one Ed25519 key counts as about 2 KiB, and one with 32 ML-DSA-44 keys
-as about 185 KiB. No setting changes this limit, and a dropped key directory is
-downloaded again when a signed request names it.
+as about 185 KiB. No setting changes this limit. A value dropped from a full
+cache is downloaded again when a signed request names it, also before the wait
+after a failure has passed.
 `allowed_hosts` is the setting that limits which hosts Aegis contacts.
 
 `allowed_hosts` limits discovery to the listed hosts. A correctly signed
