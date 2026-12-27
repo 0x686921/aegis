@@ -228,6 +228,74 @@ func TestFetcherCacheSize(t *testing.T) {
 		}
 	})
 
+	t.Run("failed lookups go before a larger directory", func(t *testing.T) {
+		t.Parallel()
+
+		srv, f, lookup := setup(t, 1<<19)
+		srv.set(serve(large))
+		lookup("/large/0", DefaultMaxKeys)
+		srv.set(status(http.StatusInternalServerError))
+		f.mu.Lock()
+		for _, e := range f.cache {
+			e.freshUntil = time.Time{}
+		}
+		f.mu.Unlock()
+		// The download fails, and the stale directory must still not count
+		// as a failed lookup.
+		lookup("/large/0", DefaultMaxKeys)
+		// Failed lookups go in random order, so a directory counted as one
+		// could outlast a short run.
+		for i := range 600 {
+			entries := len(f.cache)
+			// All paths have the same length, so one failed lookup makes
+			// room for the next.
+			lookup(fmt.Sprintf("/%03d/%s", i, strings.Repeat("a", 1900)), 0)
+			checkCacheSize(t, f)
+			if len(f.cache) < entries {
+				t.Errorf("failed lookup %d pushed out %d entries, want at most 1", i, entries+1-len(f.cache))
+			}
+		}
+		srv.set(serve(large))
+		lookup("/large/1", DefaultMaxKeys)
+		checkCacheSize(t, f)
+
+		srv.set(status(http.StatusInternalServerError))
+		lookup("/large/0", DefaultMaxKeys)
+		lookup("/large/1", DefaultMaxKeys)
+	})
+
+	t.Run("failed lookups push out one of many directories", func(t *testing.T) {
+		t.Parallel()
+
+		srv, f, lookup := setup(t, 1<<20)
+		srv.set(serve(large))
+		for i := range 5 {
+			lookup(fmt.Sprintf("/large/%d", i), DefaultMaxKeys)
+		}
+		// The directories now fill the cache.
+		f.maxSize = f.size
+		srv.set(status(http.StatusInternalServerError))
+		before := srv.hits.Load()
+		for i := range 100 {
+			path := fmt.Sprintf("/%d/%s", i, strings.Repeat("a", 1900))
+			lookup(path, 0)
+			lookup(path, 0)
+			checkCacheSize(t, f)
+		}
+		if got := srv.hits.Load() - before; got != 100 {
+			t.Errorf("want each failed lookup cached, got %d fetches for 100", got)
+		}
+		directories := 0
+		for _, e := range f.cache {
+			if e.dir != nil {
+				directories++
+			}
+		}
+		if directories != 4 {
+			t.Errorf("want 4 of 5 directories left, got %d", directories)
+		}
+	})
+
 	t.Run("entries over the number limit stop counting", func(t *testing.T) {
 		t.Parallel()
 
