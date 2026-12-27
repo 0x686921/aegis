@@ -101,7 +101,7 @@ type Handler struct {
 	NegativeTTL *caddy.Duration `json:"negative_ttl,omitempty"`
 
 	// The most key directories cached at once, counting those whose download
-	// failed.
+	// failed. The cache also holds at most 64 MiB, whatever this number is.
 	MaxCacheEntries *int `json:"max_cache_entries,omitempty"`
 
 	// The most key directory downloads in flight at once, across all agents.
