@@ -337,26 +337,24 @@ func fromTrustedProxy(r *http.Request) bool {
 // algorithms, and a min_ttl greater than max_ttl, under which every key
 // directory would stay fresh for max_ttl.
 func (h *Handler) Validate() error {
-	switch h.Mode {
-	case "", "observe", "enforce", "require":
-	default:
-		return fmt.Errorf("mode must be observe, enforce or require, not %q", h.Mode)
+	if err := check.Mode(h.Mode); err != nil {
+		return err
 	}
 
 	if err := errors.Join(
-		checkPositive("fetch_timeout", h.FetchTimeout),
-		checkPositive("max_directory_size", h.MaxDirectorySize),
-		checkPositive("ttl", h.TTL),
-		checkPositive("min_ttl", h.MinTTL),
-		checkPositive("max_ttl", h.MaxTTL),
-		checkPositive("negative_ttl", h.NegativeTTL),
-		checkPositive("max_cache_entries", h.MaxCacheEntries),
-		checkPositive("max_concurrent_fetches", h.MaxConcurrentFetches),
-		checkPositive("max_validity", h.MaxValidity),
-		checkPositive("clock_skew", h.ClockSkew),
-		checkPositive("max_signatures", h.MaxSignatures),
-		checkPositive("max_nonces", h.MaxNonces),
-		checkPositive("nonce_store_timeout", h.NonceStoreTimeout),
+		check.Positive("fetch_timeout", h.FetchTimeout),
+		check.Positive("max_directory_size", h.MaxDirectorySize),
+		check.Positive("ttl", h.TTL),
+		check.Positive("min_ttl", h.MinTTL),
+		check.Positive("max_ttl", h.MaxTTL),
+		check.Positive("negative_ttl", h.NegativeTTL),
+		check.Positive("max_cache_entries", h.MaxCacheEntries),
+		check.Positive("max_concurrent_fetches", h.MaxConcurrentFetches),
+		check.Positive("max_validity", h.MaxValidity),
+		check.Positive("clock_skew", h.ClockSkew),
+		check.Positive("max_signatures", h.MaxSignatures),
+		check.Positive("max_nonces", h.MaxNonces),
+		check.Positive("nonce_store_timeout", h.NonceStoreTimeout),
 	); err != nil {
 		return err
 	}
@@ -368,41 +366,10 @@ func (h *Handler) Validate() error {
 		return errors.New("nonce_store_timeout needs nonce_store")
 	}
 
-	// JSON "algorithms": [] decodes to an empty list, which wba would
-	// replace with its default.
-	if h.Algorithms != nil && len(h.Algorithms) == 0 {
-		return errors.New("algorithms must name at least one algorithm")
+	if err := check.Algorithms(h.Algorithms); err != nil {
+		return err
 	}
-	for i, name := range h.Algorithms {
-		switch name {
-		case wba.AlgMLDSA44, wba.AlgEd25519, wba.AlgRSAPSSSHA512, wba.AlgECDSAP256SHA256, wba.AlgECDSAP384SHA384:
-		default:
-			return fmt.Errorf("algorithms must be among ml-dsa-44, ed25519, rsa-pss-sha512, ecdsa-p256-sha256 and ecdsa-p384-sha384, not %q", name)
-		}
-		if slices.Contains(h.Algorithms[:i], name) {
-			return fmt.Errorf("algorithms names %q twice", name)
-		}
-	}
-
-	minTTL, minName := wba.DefaultMinTTL, "the default min_ttl"
-	if h.MinTTL != nil {
-		minTTL, minName = time.Duration(*h.MinTTL), "min_ttl"
-	}
-	maxTTL, maxName := wba.DefaultMaxTTL, "the default max_ttl"
-	if h.MaxTTL != nil {
-		maxTTL, maxName = time.Duration(*h.MaxTTL), "max_ttl"
-	}
-	if minTTL > maxTTL {
-		return fmt.Errorf("%s %s is greater than %s %s", minName, minTTL, maxName, maxTTL)
-	}
-	return nil
-}
-
-func checkPositive[T ~int | ~int64](name string, v *T) error {
-	if v != nil && *v <= 0 {
-		return fmt.Errorf("%s must be positive", name)
-	}
-	return nil
+	return check.TTLs((*time.Duration)(h.MinTTL), (*time.Duration)(h.MaxTTL))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
