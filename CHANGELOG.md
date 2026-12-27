@@ -19,6 +19,17 @@ section for that version. Merging the pull request tags the release.
 
 ### Fixed
 
+## [0.3.3] - 2026-12-27
+
+### Changed
+
+- A signature that has more than 128 parameters, or whose covered components read more than 64 KiB in total, no longer verifies. It gets `invalid` with reason `profile`, which `enforce` and `require` block with `403`. The agent has to cover fewer or shorter values, or send fewer parameters. [#49](https://github.com/kauricre/aegis/pull/49)
+
+### Fixed
+
+- Aegis now keeps at most 64 MiB of key directories in its cache, also when `max_cache_entries` allows more, and over that limit first drops `Signature-Agent` values whose downloads have only failed, then the largest key directories; it used to limit only their number, so key directories with many large keys could take gigabytes of memory. A dropped value is downloaded again when a signed request names it, also before the wait after a failed download has passed. [#49](https://github.com/kauricre/aegis/pull/49)
+- Without `nonce_store`, Aegis now keeps a SHA-256 digest of each nonce together with the URL of its key directory, and each host name once; it used to keep the whole URL with every nonce, so nonces of agents with long URLs took more memory. Which requests get `replay` does not change. [#49](https://github.com/kauricre/aegis/pull/49)
+
 ## [0.3.2] - 2026-12-26
 
 ### Changed
