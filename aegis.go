@@ -22,6 +22,7 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/0x686921/aegis/internal/check"
 	"github.com/0x686921/aegis/internal/wba"
 	"go.uber.org/zap"
 )
@@ -628,7 +629,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	res, err := h.verifier.Verify(&v)
 	outcome := wba.OutcomeOf(err).String()
-	reason := reasonOf(err)
+	reason := check.ReasonOf(err)
 	signed := !errors.Is(err, wba.ErrNoSignature)
 	var agent, keyID, label string
 	if err == nil {
@@ -683,7 +684,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 	}
 
-	if status, challenge := blockStatus(h.Mode, err); status != 0 {
+	if status, challenge := check.BlockStatus(h.Mode, err); status != 0 {
 		if challenge {
 			// With the default options, WriteChallenge cannot fail.
 			_ = wba.WriteChallenge(w, wba.ChallengeOptions{})
@@ -741,64 +742,6 @@ func cgiName(header string) string {
 		}
 		return '_'
 	}, header)
-}
-
-// blockStatus returns the status code with which mode blocks a request that
-// the verifier checked with err, and whether the response is a challenge. A zero
-// status lets the request through.
-func blockStatus(mode string, err error) (status int, challenge bool) {
-	outcome := wba.OutcomeOf(err)
-	switch {
-	case outcome == wba.OutcomeInvalid && (mode == "enforce" || mode == "require"):
-		return wba.StatusCode(err), false
-	case outcome == wba.OutcomeUnverified && mode == "require":
-		return http.StatusForbidden, true
-	}
-	return 0, false
-}
-
-// reasonOf returns the short code for why the verifier did not verify a request,
-// given the error it returned: empty when it verified, and other for an error
-// the module does not know.
-func reasonOf(err error) string {
-	switch {
-	case err == nil:
-		return ""
-	case errors.Is(err, wba.ErrNoSignature):
-		return "no_signature"
-	case errors.Is(err, wba.ErrMalformedSignature), errors.Is(err, wba.ErrMalformedSignatureAgent):
-		return "malformed"
-	case errors.Is(err, wba.ErrInsecureTransport):
-		return "insecure_transport"
-	case errors.Is(err, wba.ErrProfile):
-		return "profile"
-	case errors.Is(err, wba.ErrNotYetValid):
-		return "not_yet_valid"
-	case errors.Is(err, wba.ErrExpired):
-		return "expired"
-	case errors.Is(err, wba.ErrValidityTooLong):
-		return "validity_too_long"
-	case errors.Is(err, wba.ErrBadSignature):
-		return "bad_signature"
-	case errors.Is(err, wba.ErrKeyUnknown):
-		return "key_unknown"
-	case errors.Is(err, wba.ErrDiscovery):
-		return "discovery_failed"
-	case errors.Is(err, wba.ErrNonceRequired):
-		return "nonce_required"
-	case errors.Is(err, wba.ErrReplay):
-		return "replay"
-	case errors.Is(err, wba.ErrNonceStore):
-		return "nonce_store"
-	case errors.Is(err, wba.ErrTooManySignatures):
-		return "too_many_signatures"
-	case errors.Is(err, wba.ErrAmbiguous):
-		return "ambiguous"
-	case errors.Is(err, wba.ErrUnsupportedAlgorithm):
-		return "unsupported_algorithm"
-	default:
-		return "other"
-	}
 }
 
 // Interface guards
