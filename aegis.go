@@ -5,8 +5,6 @@ package aegis
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -258,11 +256,7 @@ type recordedNonce struct {
 const recordedNoncesVar = "web_bot_auth.recorded_nonces"
 
 func (s sharedNonceStore) CheckAndRecord(ctx context.Context, scope, nonce string, until time.Time) (bool, error) {
-	// An agent can send a nonce of any length, and its digest has one size. The
-	// digest is in hex because a store that compares without case would confuse
-	// two base64 values.
-	digest := sha256.Sum256([]byte(nonce))
-	nonce = hex.EncodeToString(digest[:])
+	nonce = check.NonceDigest(nonce)
 	key := recordedNonce{s.id, scope, nonce}
 	recorded, _ := caddyhttp.GetVar(ctx, recordedNoncesVar).(map[recordedNonce]bool)
 	if recorded[key] {
