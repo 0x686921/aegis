@@ -285,8 +285,8 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 // A failed lookup never replaces the directory cached under its own key
 // (protocol draft Section 6.10). The last good directory keeps being returned
 // until a lookup succeeds or a full cache evicts it. A successful lookup always
-// replaces it, even if keys disappear. In a full cache, a new failed lookup
-// takes the place of another failed lookup when there is one.
+// replaces it, even if keys disappear. A full cache evicts failed lookups under
+// other keys before any directory.
 func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.URL, error) {
 	if dir, identifier, final, err := f.Cached(lookup); final {
 		return dir, identifier, err
@@ -465,15 +465,27 @@ func (f *Fetcher) evictLocked(now time.Time) {
 }
 
 // resizeLocked counts the entry under key again after it changed, and drops
-// other entries until the cache fits maxSize. The largest goes first, so agents
-// with many or large keys push out each other and not the small directories that
-// most agents have.
+// other entries until the cache fits maxSize. Failed lookups go first, because
+// an agent whose directory is gone does not verify while its server is down.
+// After them the largest directory goes first, so agents with many or large keys
+// push out each other and not the small directories that most agents have.
 func (f *Fetcher) resizeLocked(key string) {
 	e := f.cache[key]
 	f.size -= e.size
 	e.size = entrySize(key, e.dir)
 	f.size += e.size
 
+	// One large directory can take the place of many failed lookups, and a scan
+	// of the cache for each of them would hold the lock for long.
+	for k, e := range f.cache {
+		if f.size <= f.maxSize {
+			break
+		}
+		if k != key && e.dir == nil {
+			delete(f.cache, k)
+			f.size -= e.size
+		}
+	}
 	for f.size > f.maxSize && len(f.cache) > 1 {
 		var victim string
 		var size int
