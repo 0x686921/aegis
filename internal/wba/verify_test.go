@@ -881,6 +881,316 @@ func TestVerifyManyComponentsIsFast(t *testing.T) {
 	t.Logf("Verify took %s for 100,000 components", elapsed)
 }
 
+// lookupCounter is a resolver that counts its lookups and finds nothing.
+type lookupCounter struct{ lookups int }
+
+func (c *lookupCounter) Resolve(context.Context, Lookup) (*Directory, *url.URL, error) {
+	c.lookups++
+	return nil, nil, errors.New("no such directory")
+}
+
+// limitRequest returns a request for target whose signature covers @authority,
+// a Signature-Agent member and components, and has params. With "/" as target
+// and without components, its covered components read limitRequestSize bytes,
+// and it has 5 parameters.
+func limitRequest(target, components, params string) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, target, nil)
+	now := time.Now().Unix()
+	r.Header.Set("Signature-Agent", `s="https://signature-agent.test"`)
+	r.Header.Set("Signature-Input", fmt.Sprintf(`sig1=("@authority" "signature-agent";key="s"%s);created=%d;expires=%d;keyid="k";tag="web-bot-auth"%s`,
+		components, now, now+60, params))
+	r.Header.Set("Signature", "sig1=:AA==:")
+	return r
+}
+
+const limitRequestSize = 3*len("example.com") + len(`s="https://signature-agent.test"`) + 2
+
+// checkLimit verifies r and checks that it is refused before the key lookup
+// when over is true, and that its key is looked up otherwise.
+func checkLimit(t *testing.T, r *http.Request, over bool) {
+	t.Helper()
+
+	var resolver lookupCounter
+	v, err := NewVerifier(VerifierOptions{Resolver: &resolver, AllowInsecure: true})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	wantOutcome, wantErr, wantLookups := OutcomeUnverified, ErrDiscovery, 1
+	if over {
+		wantOutcome, wantErr, wantLookups = OutcomeInvalid, ErrProfile, 0
+	}
+	_, err = v.Verify(r)
+	if OutcomeOf(err) != wantOutcome || !errors.Is(err, wantErr) {
+		t.Errorf("want %s %v, got %.300v", wantOutcome, wantErr, err)
+	}
+	if resolver.lookups != wantLookups {
+		t.Errorf("key lookups: want %d, got %d", wantLookups, resolver.lookups)
+	}
+}
+
+// Each kind of component counts size bytes. A covered header fills the rest up
+// to the limit, and then one byte more.
+func TestVerifyReadLimit(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name       string
+		target     string   // / when empty
+		connect    *url.URL // the URL of an extended CONNECT, whose request target is only the host
+		host       string   // the Host header, that of the target when empty
+		header     []string // the lines of the X-D header
+		trailer    []string // the lines of the X-D trailer field
+		components string
+		nested     bool // the components are the Signature and Signature-Input members of another signature
+		size       int
+	}{
+		{name: "nothing else"},
+		{name: "@method", components: ` "@method"`, size: 3},
+		{name: "@authority again", components: ` "@authority";tr`, size: 33},
+		{name: "@scheme", components: ` "@scheme"`, size: 45},
+		{name: "@target-uri", components: ` "@target-uri"`, size: 45},
+		{name: "@request-target", components: ` "@request-target"`, size: 45},
+		{name: "@path", target: "/abc", components: ` "@path"`, size: 48},
+		{name: "@query", target: "/?abc", components: ` "@query"`, size: 49},
+		{name: "unknown derived component", components: ` "@unknown"`, size: 45},
+		{name: "@path under three parameters", components: ` "@path" "@path";sf "@path";bs`, size: 135},
+		{name: "@target-uri with another host", target: "http://longer.example.com/", host: "example.com", components: ` "@target-uri"`, size: 112},
+
+		{name: "extended CONNECT", connect: &url.URL{Scheme: "https", Path: "/abc"}, components: ` "@path"`, size: 86},
+		{name: "extended CONNECT with a query", connect: &url.URL{Scheme: "https", Path: "/", RawQuery: "a=b"}, components: ` "@query" "@request-target"`, size: 160},
+		{name: "extended CONNECT with another scheme", connect: &url.URL{Scheme: "longscheme", Path: "/"}, components: ` "@scheme"`, size: 92},
+		{name: "extended CONNECT without a slash", connect: &url.URL{Scheme: "https", Opaque: "abc"}, components: ` "@target-uri"`, size: 77},
+		{name: "extended CONNECT with a parameter", connect: &url.URL{Scheme: "https", Path: "/", RawQuery: "a=b"}, components: ` "@query-param";name="a"`, size: 5},
+
+		{name: "@query-param", target: "/?a=b", components: ` "@query-param";name="a"`, size: 5},
+		{name: "@query-param twice", target: "/?a=b", components: ` "@query-param";name="a";key="1" "@query-param";name="a";key="2"`, size: 10},
+		{name: "@query-param of two names", target: "/?a=b", components: ` "@query-param";name="a" "@query-param";name="b"`, size: 5},
+		{name: "@query-param of names that decode to the same", target: "/?a=b", components: ` "@query-param";name="a" "@query-param";name="%61"`, size: 5},
+		{name: "@query-param of two names, one three times", target: "/?a=b", components: ` "@query-param";name="b" "@query-param";name="a" "@query-param";name="a";key="1" "@query-param";name="b";key="1" "@query-param";name="a";key="2"`, size: 15},
+		{name: "@query-param without a String name", target: "/?a=b", components: ` "@query-param" "@query-param";name=a "@query-param";name=:YQ==:`, size: 15},
+		{name: "@query-param with characters sent as they are", target: "/?aZ0*-._", components: ` "@query-param";name="a"`, size: 7},
+		{name: "@query-param with percent-encoding", target: "/?%FF%2f", components: ` "@query-param";name="a"`, size: 14},
+		{name: "@query-param with raw bytes", target: "/?\xff!", components: ` "@query-param";name="a"`, size: 12},
+
+		{name: "header", header: []string{"abc"}, components: ` "x-d"`, size: 5},
+		{name: "header named in another case", header: []string{"abc"}, components: ` "X-D"`, size: 5},
+		{name: "header of several lines", header: []string{"a", "", "b"}, components: ` "x-d"`, size: 8},
+		{name: "header with sf", header: []string{"abc"}, components: ` "x-d";sf`, size: 5},
+		{name: "header with bs", header: []string{"abc", ""}, components: ` "x-d";bs`, size: 12},
+		{name: "missing header", components: ` "x-d"`},
+		{name: "header member", header: []string{"a, b"}, components: ` "x-d";key="a"`, size: 6},
+		{name: "two members of one header", header: []string{"a", "b"}, components: ` "x-d";key="a" "x-d";key="b"`, size: 12},
+		{name: "missing member", header: []string{"a, b"}, components: ` "x-d";key="c"`, size: 6},
+		{name: "trailer field", trailer: []string{"abc"}, components: ` "x-d";tr`, size: 5},
+		{name: "two members of a trailer field", trailer: []string{"a, b"}, components: ` "x-d";tr;key="a" "x-d";tr;key="b"`, size: 12},
+		{name: "another signature", components: ` "signature";key="o" "signature-input";key="o"`, nested: true},
+	} {
+		for _, extra := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, %d over", tt.name, extra), func(t *testing.T) {
+				t.Parallel()
+
+				r := limitRequest(cmp.Or(tt.target, "/"), tt.components+` "x-fill"`, "")
+				if tt.connect != nil {
+					u := *tt.connect
+					u.Host = r.Host
+					r.Method, r.URL, r.RequestURI = http.MethodConnect, &u, r.Host
+				}
+				r.Host = cmp.Or(tt.host, r.Host)
+				r.Header["X-D"] = tt.header
+				r.Trailer = http.Header{"X-D": tt.trailer}
+				size := limitRequestSize + tt.size
+				if tt.nested {
+					r.Header.Add("Signature-Input", "o=()")
+					r.Header.Add("Signature", "o=:AA==:")
+					for _, name := range []string{"Signature-Input", "Signature"} {
+						for _, line := range r.Header[name] {
+							size += len(line) + 2
+						}
+					}
+				}
+				r.Header.Set("X-Fill", strings.Repeat("a", 65536-size-2+extra))
+				checkLimit(t, r, extra > 0)
+			})
+		}
+	}
+}
+
+func TestVerifyParameterLimit(t *testing.T) {
+	t.Parallel()
+
+	// many returns n parameters that end in suffix.
+	many := func(n int, suffix string) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, ";p%d%s", i, suffix)
+		}
+		return b.String()
+	}
+	for _, tt := range []struct {
+		name string
+		// The two hold n parameters together.
+		components, params func(n int) string
+	}{
+		{name: "of the signature", params: func(n int) string { return many(n, "") }},
+		{name: "of a component", components: func(n int) string { return ` "x-d"` + many(n, "") }},
+		{name: "false", components: func(n int) string { return ` "x-d"` + many(n, "=?0") }},
+		{
+			name:       "of the signature and components",
+			components: func(n int) string { return ` "x-d"` + many(40, "") + ` "x-e"` + many(40, "") },
+			params:     func(n int) string { return many(n-80, "=1") },
+		},
+	} {
+		for _, extra := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, %d over", tt.name, extra), func(t *testing.T) {
+				t.Parallel()
+
+				var components, params string
+				if tt.components != nil {
+					components = tt.components(128 - 5 + extra)
+				}
+				if tt.params != nil {
+					params = tt.params(128 - 5 + extra)
+				}
+				checkLimit(t, limitRequest("/", components, params), extra > 0)
+			})
+		}
+	}
+}
+
+// A signature at both limits verifies.
+func TestVerifyAtLimits(t *testing.T) {
+	t.Parallel()
+
+	key := mustGenerate(t, "ed25519")
+	v, err := NewVerifier(VerifierOptions{StaticKeys: []crypto.PublicKey{key.Public()}, AllowInsecure: true})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name          string
+		bytes, params int
+		wantOutcome   Outcome
+	}{
+		{name: "at both", bytes: 65536, params: 128, wantOutcome: OutcomeVerified},
+		{name: "one byte over", bytes: 65537, params: 128, wantOutcome: OutcomeInvalid},
+		{name: "one parameter over", bytes: 65536, params: 129, wantOutcome: OutcomeInvalid},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("X-Fill", strings.Repeat("a", tt.bytes-3*len("example.com")-2))
+			cfg := httpsign.NewSignConfig().SetTag(TagWebBotAuth).SetKeyID(mustThumbprint(t, key.Public())).SetExpiresAfter(60)
+			// created, expires, keyid, tag and alg make five.
+			for n := range tt.params - 5 {
+				cfg.AddCustomParam(fmt.Sprintf("p%d", n), true)
+			}
+			signCustom(t, r, key, "sig1", cfg, httpsign.NewFields().AddHeaders("@authority", "x-fill"))
+
+			_, err := v.Verify(r)
+			if got := OutcomeOf(err); got != tt.wantOutcome {
+				t.Fatalf("outcome: want %s, got %s (%v)", tt.wantOutcome, got, err)
+			}
+			if tt.wantOutcome == OutcomeInvalid && !errors.Is(err, ErrProfile) {
+				t.Errorf("error: want %v, got %v", ErrProfile, err)
+			}
+		})
+	}
+}
+
+// Only what the checked signature covers counts.
+func TestVerifyReadLimitOnlyCovered(t *testing.T) {
+	t.Parallel()
+
+	key := mustGenerate(t, "ed25519")
+	v, err := NewVerifier(VerifierOptions{StaticKeys: []crypto.PublicKey{key.Public()}, AllowInsecure: true})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/?a="+strings.Repeat("a", 100000), nil)
+	r.Header.Set("X-D", strings.Repeat("a", 500000))
+	signCustom(t, r, key, "sig1",
+		httpsign.NewSignConfig().SetTag(TagWebBotAuth).SetKeyID(mustThumbprint(t, key.Public())).SetExpiresAfter(60),
+		httpsign.NewFields().AddHeaders("@authority", "@method"))
+	r.Header.Add("Signature-Input", `other=("@path" "x-d")`+strings.Repeat(";a;b", 100)+`;tag="other"`)
+	r.Header.Add("Signature", "other=:AA==:")
+
+	if _, err := v.Verify(r); err != nil {
+		t.Errorf("want verified, got %v", err)
+	}
+}
+
+// A signature may cover many query parameters when each is covered once.
+func TestVerifyManyQueryParameters(t *testing.T) {
+	t.Parallel()
+
+	key := mustGenerate(t, "ed25519")
+	v, err := NewVerifier(VerifierOptions{StaticKeys: []crypto.PublicKey{key.Public()}, AllowInsecure: true})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	for _, tt := range []struct{ params, characters int }{{40, 60}, {8, 300}} {
+		t.Run(fmt.Sprintf("%d with %d characters", tt.params, tt.characters), func(t *testing.T) {
+			t.Parallel()
+
+			query := "p0=" + url.QueryEscape(strings.Repeat("あ", tt.characters))
+			fields := httpsign.NewFields().AddHeaders("@authority", "@method", "@path").AddQueryParam("p0")
+			for n := range tt.params - 1 {
+				name := fmt.Sprintf("p%d", n+1)
+				query += "&" + name + "=1"
+				fields.AddQueryParam(name)
+			}
+			r := httptest.NewRequest(http.MethodGet, "/search?"+query, nil)
+			signCustom(t, r, key, "sig1",
+				httpsign.NewSignConfig().SetTag(TagWebBotAuth).SetKeyID(mustThumbprint(t, key.Public())).SetExpiresAfter(60), fields)
+
+			if _, err := v.Verify(r); err != nil {
+				t.Errorf("want verified, got %v", err)
+			}
+		})
+	}
+}
+
+// One long value covered 60 times is refused before the key lookup, and so is
+// a long query with 60 covered parameters or a long path of an extended
+// CONNECT. More than 61 components with two parameters each would be over the
+// parameter limit.
+func TestVerifyReadLimitRepeated(t *testing.T) {
+	t.Parallel()
+
+	var members, params, names strings.Builder
+	for n := range 60 {
+		fmt.Fprintf(&members, ` "x-d";key="k%d"`, n)
+		fmt.Fprintf(&params, ` "@query-param";name="a";key="k%d"`, n)
+		fmt.Fprintf(&names, ` "@query-param";name="p%d"`, n)
+	}
+	for _, size := range []int{16 << 10, 64 << 10, 1 << 20} {
+		query := "/?a=" + strings.Repeat("%FF", size/3)
+		connect := limitRequest("/", ` "@path" "@path";sf "@path";bs "@path";tr`, "")
+		connect.Method, connect.RequestURI = http.MethodConnect, connect.Host
+		connect.URL = &url.URL{Scheme: "https", Host: connect.Host, Path: "/" + strings.Repeat("a", size)}
+		for _, tt := range []struct {
+			name string
+			r    *http.Request
+		}{
+			{"header members", limitRequest("/", members.String(), "")},
+			{"query parameter", limitRequest(query, params.String(), "")},
+			{"query parameters", limitRequest(query+strings.Repeat("&p=%FF", 5000), names.String(), "")},
+			{"extended CONNECT", connect},
+		} {
+			t.Run(fmt.Sprintf("%s, %d bytes", tt.name, size), func(t *testing.T) {
+				t.Parallel()
+
+				tt.r.Header.Set("X-D", strings.Repeat("a,", size/2)+"a")
+				checkLimit(t, tt.r, true)
+			})
+		}
+	}
+}
+
 // The time checks keep samesame's clock_skew and max_validity, which
 // Cloudflare's web-bot-auth crate 0.9.0 does not have. Otherwise they follow
 // the crate. created is checked first, then expires, both before the key is
@@ -1775,6 +2085,19 @@ func TestVerifyComponentValues(t *testing.T) {
 		// httpsign v0.6.1 wrote one line into the signature base for each value.
 		{name: "@query-param name sent twice", target: "/?a=1&a=2", component: `"@query-param";name="a"`, signed: "1\n\"@query-param\";name=\"a\": 2", wantOutcome: OutcomeInvalid},
 
+		{name: "@query-param raw byte outside UTF-8", target: "/?a=\xff", component: `"@query-param";name="a"`, signed: "%EF%BF%BD", wantOutcome: OutcomeVerified},
+		{name: "@query-param raw character outside ASCII", target: "/?a=é", component: `"@query-param";name="a"`, signed: "%C3%A9", wantOutcome: OutcomeVerified},
+		{name: "@query-param raw punctuation", target: "/?a=!!!!", component: `"@query-param";name="a"`, signed: "%21%21%21%21", wantOutcome: OutcomeVerified},
+		{name: "@query-param lone percent sign", target: "/?a=%%9", component: `"@query-param";name="a"`, signed: "%25%259", wantOutcome: OutcomeVerified},
+
+		{name: "@scheme", component: `"@scheme"`, signed: "http", wantOutcome: OutcomeVerified},
+		{name: "@query without a query", component: `"@query"`, signed: "?", wantOutcome: OutcomeVerified},
+		{name: "@target-uri over https", https: true, component: `"@target-uri"`, signed: "https://example.com/", wantOutcome: OutcomeVerified},
+		{name: "@target-uri with percent signs in the host", host: "%%%%%%%%", authority: "%%%%%%%%", component: `"@target-uri"`, signed: "http://%25%25%25%25%25%25%25%25/", wantOutcome: OutcomeVerified},
+
+		{name: "header of several lines", header: []string{"a", "", "b"}, component: `"x-a"`, signed: "a, , b", wantOutcome: OutcomeVerified},
+		{name: "header covered with bs", header: []string{"a", "", "b"}, component: `"x-a";bs`, signed: ":YQ==:, ::, :Yg==:", wantOutcome: OutcomeVerified},
+		{name: "header member without a value", header: []string{"a"}, component: `"x-a";key="a"`, signed: "?1", wantOutcome: OutcomeVerified},
 		{name: "non-ASCII header value", header: []string{"é"}, component: `"x-a"`, signed: "é", wantOutcome: OutcomeInvalid},
 		{name: "header covered with sf", header: []string{"a=1,  b=2"}, component: `"x-a";sf`, signed: "a=1, b=2", wantOutcome: OutcomeInvalid},
 		{name: "String split over two header lines", header: []string{`b="x`, `y"`}, component: `"x-a";key="b"`, signed: `"x,y"`, wantOutcome: OutcomeInvalid},
@@ -1817,6 +2140,17 @@ func TestVerifyComponentValues(t *testing.T) {
 			}
 			if tt.wantOutcome == OutcomeInvalid && !errors.Is(err, ErrBadSignature) {
 				t.Errorf("error: want %v, got %v", ErrBadSignature, err)
+			}
+
+			// The signature verified, so signed is the value that was read.
+			if tt.wantOutcome == OutcomeVerified {
+				item, err := httpsfv.UnmarshalItem([]string{component})
+				if err != nil {
+					t.Fatalf("UnmarshalItem: %v", err)
+				}
+				if got, want := componentSize(r, item), len(cmp.Or(tt.signed, tt.target, "/")); got < want {
+					t.Errorf("componentSize: want at least %d, got %d", want, got)
+				}
 			}
 		})
 	}

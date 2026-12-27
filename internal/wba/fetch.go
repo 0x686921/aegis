@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,9 @@ const (
 )
 
 const (
+	// maxCacheSize bounds the size of the cache in bytes, by entrySize.
+	maxCacheSize = 64 << 20
+
 	// maxErrorLength bounds the message of a failed lookup in bytes.
 	maxErrorLength = 256
 
@@ -136,7 +140,7 @@ type FetcherOptions struct {
 	NegativeTTL time.Duration
 
 	// MaxCacheEntries caps the number of cached directories. Defaults to
-	// DefaultMaxCacheEntries.
+	// DefaultMaxCacheEntries. The cache is also limited to 64 MiB.
 	MaxCacheEntries int
 
 	// MaxConcurrentFetches caps fetches in flight across all origins.
@@ -178,10 +182,14 @@ type Fetcher struct {
 
 	mu    sync.Mutex
 	cache map[string]*cacheEntry
+	size  int // the sum of the sizes of all entries
 	slots chan struct{}
+
+	maxSize int // maxCacheSize, which tests lower
 }
 
 type cacheEntry struct {
+	size         int // see entrySize
 	dir          *Directory
 	source       *url.URL // the URL dir was fetched from
 	etag         string
@@ -264,8 +272,9 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 				return http.ErrUseLastResponse
 			},
 		},
-		cache: make(map[string]*cacheEntry),
-		slots: make(chan struct{}, opts.MaxConcurrentFetches),
+		cache:   make(map[string]*cacheEntry),
+		maxSize: maxCacheSize,
+		slots:   make(chan struct{}, opts.MaxConcurrentFetches),
 	}
 }
 
@@ -276,8 +285,8 @@ func NewFetcher(opts FetcherOptions) *Fetcher {
 // A failed lookup never replaces the directory cached under its own key
 // (protocol draft Section 6.10). The last good directory keeps being returned
 // until a lookup succeeds or a full cache evicts it. A successful lookup always
-// replaces it, even if keys disappear. In a full cache, a new failed lookup
-// takes the place of another failed lookup when there is one.
+// replaces it, even if keys disappear. A full cache evicts failed lookups under
+// other keys before any directory.
 func (f *Fetcher) Resolve(ctx context.Context, lookup Lookup) (*Directory, *url.URL, error) {
 	if dir, identifier, final, err := f.Cached(lookup); final {
 		return dir, identifier, err
@@ -385,6 +394,7 @@ func (f *Fetcher) refresh(ctx context.Context, key string, lookup Lookup) (resol
 		f.evictLocked(now)
 		e = &cacheEntry{}
 		f.cache[key] = e
+		f.resizeLocked(key)
 	}
 
 	if err == nil && res.notModified && e.dir == nil {
@@ -411,6 +421,7 @@ func (f *Fetcher) refresh(ctx context.Context, key string, lookup Lookup) (resol
 		e.source = fetched
 		e.etag = res.etag
 		e.lastModified = res.lastModified
+		f.resizeLocked(key)
 	}
 	e.freshUntil = now.Add(res.ttl)
 	e.failures = 0
@@ -449,7 +460,60 @@ func (f *Fetcher) evictLocked(now time.Time) {
 			stale = now.After(e.freshUntil) && now.After(e.retryAfter)
 		}
 	}
+	f.size -= f.cache[victim].size
 	delete(f.cache, victim)
+}
+
+// resizeLocked counts the entry under key again after it changed, and drops
+// other entries until the cache fits maxSize. Failed lookups go first, because
+// an agent whose directory is gone does not verify while its server is down.
+// After them the largest directory goes first, so agents with many or large keys
+// push out each other and not the small directories that most agents have.
+func (f *Fetcher) resizeLocked(key string) {
+	e := f.cache[key]
+	f.size -= e.size
+	e.size = entrySize(key, e.dir)
+	f.size += e.size
+
+	// One large directory can take the place of many failed lookups, and a scan
+	// of the cache for each of them would hold the lock for long.
+	for k, e := range f.cache {
+		if f.size <= f.maxSize {
+			break
+		}
+		if k != key && e.dir == nil {
+			delete(f.cache, k)
+			f.size -= e.size
+		}
+	}
+	for f.size > f.maxSize && len(f.cache) > 1 {
+		var victim string
+		var size int
+		for k, e := range f.cache {
+			if k != key && e.size > size {
+				victim, size = k, e.size
+			}
+		}
+		delete(f.cache, victim)
+		f.size -= size
+	}
+}
+
+// entrySize returns how many bytes of memory the cache entry of dir under key
+// counts as, at least as many as it takes. dir is nil when no lookup succeeded.
+// The numbers cover the largest use measured, on Go 1.27 with jwx v4.7.2, which
+// keeps each key in several forms.
+func entrySize(key string, dir *Directory) int {
+	size := 1024 + 3*len(key)
+	if dir == nil {
+		return size
+	}
+	for _, k := range dir.Keys {
+		// A key from NewKey always has a JSON form.
+		data, _ := json.Marshal(k.JWK)
+		size += 512 + 3*len(data)
+	}
+	return size
 }
 
 type fetchResult struct {
