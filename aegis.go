@@ -5,23 +5,20 @@ package aegis
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/textproto"
-	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/0x686921/aegis/internal/check"
 	"github.com/0x686921/aegis/internal/wba"
 	"go.uber.org/zap"
 )
@@ -180,8 +177,8 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	// A new fetcher or nonce store opens no connections and starts no
 	// goroutines, so the one LoadOrStore drops when it finds a stored one
 	// costs nothing to drop.
-	fetcher, _ := fetchers.LoadOrStore(h.fetcherKey, newKeyResolver(fetcherOpts))
-	verifierOpts.Resolver = fetcher.(*keyResolver)
+	fetcher, _ := fetchers.LoadOrStore(h.fetcherKey, check.NewKeyResolver(fetcherOpts))
+	verifierOpts.Resolver = fetcher.(*check.KeyResolver)
 	if h.NonceStoreRaw == nil {
 		nonceStore, _ := nonceStores.LoadOrStore(h.nonceStoreKey, wba.NewMemoryNonceStore(nonceStoreSize))
 		h.memoryNonces = true
@@ -234,187 +231,6 @@ func (h *Handler) Cleanup() error {
 	return nil
 }
 
-// keyResolver looks up key directories with wba's fetcher and limits the
-// downloads. That fetcher downloads in a goroutine that outlives the request
-// and waits, with no time limit, for one of max_concurrent_fetches download
-// slots, so without the limit every request that needed a download while all
-// slots were busy would leave such a goroutine behind, also after its client
-// disconnected.
-//
-// A request whose answer the fetcher has cached gets it at once. Any other
-// lookup, also one of an agent whose cached key directory is stale, waits for
-// one of max_concurrent_fetches slots of its own, but only while a request
-// waits for it, and keeps the slot until the fetcher answers it, so at most
-// that many lookups are in the fetcher at once. The slot covers every download
-// of the lookup, also the second one when an agent's well-known key directory
-// is absent.
-//
-// A lookup takes one of hostShare places of its host name before it waits for
-// a slot, so one slow host cannot hold every slot when there are several, and
-// the lookups that wait for a busy host hold none.
-//
-// A request waits at most timeout for its lookup to start. Then it gets the
-// stale key directory when the fetcher has one. net/http does not cancel an
-// HTTP/1.1 request whose client disconnects before its body is read, so this
-// also ends the wait of such a request.
-type keyResolver struct {
-	fetcher   *wba.Fetcher
-	slots     chan struct{}
-	hostShare int
-	timeout   time.Duration
-
-	mu sync.Mutex
-	// The lookups that have not ended, by key.
-	lookups map[string]*lookup
-	// The hosts of these lookups and of ended ones whose run has not returned,
-	// by name without the port.
-	hosts map[string]*lookupHost
-}
-
-// lookup is one lookup of a key directory that needs a download, shared by the
-// requests that wait for it.
-type lookup struct {
-	waiters   int           // the requests that wait for it
-	started   bool          // whether it has a slot and is in the fetcher
-	abandoned chan struct{} // closed when the last request leaves before it starts
-	done      chan struct{} // closed once dir, id and err are set
-	dir       *wba.Directory
-	id        *url.URL
-	err       error
-}
-
-// lookupHost is a host name that lookups download from.
-type lookupHost struct {
-	lookups int           // the lookups that use it
-	slots   chan struct{} // its share of the resolver's slots
-}
-
-func newKeyResolver(opts wba.FetcherOptions) *keyResolver {
-	// Provision runs before Validate rejects a negative limit, which, like
-	// zero, wba replaces with its default.
-	slots, timeout := opts.MaxConcurrentFetches, opts.Timeout
-	if slots <= 0 {
-		slots = wba.DefaultMaxConcurrentFetches
-	}
-	if timeout <= 0 {
-		timeout = wba.DefaultFetchTimeout
-	}
-	return &keyResolver{
-		fetcher:   wba.NewFetcher(opts),
-		slots:     make(chan struct{}, slots),
-		hostShare: max(slots/4, 1),
-		timeout:   timeout,
-		lookups:   make(map[string]*lookup),
-		hosts:     make(map[string]*lookupHost),
-	}
-}
-
-func (r *keyResolver) Resolve(ctx context.Context, where wba.Lookup) (*wba.Directory, *url.URL, error) {
-	key := where.Key()
-	r.mu.Lock()
-	// A started lookup leaves r.lookups only after the fetcher has cached its
-	// result, so with mu held a request cannot miss both.
-	if dir, id, final, err := r.fetcher.Cached(where); final {
-		r.mu.Unlock()
-		return dir, id, err
-	}
-	l := r.lookups[key]
-	if l == nil {
-		l = &lookup{abandoned: make(chan struct{}), done: make(chan struct{})}
-		r.lookups[key] = l
-		// All URLs of a lookup are on one host.
-		name := where.URLs[0].Hostname()
-		host := r.hosts[name]
-		if host == nil {
-			host = &lookupHost{slots: make(chan struct{}, r.hostShare)}
-			r.hosts[name] = host
-		}
-		host.lookups++
-		go r.run(key, where, l, name, host)
-	}
-	l.waiters++
-	r.mu.Unlock()
-
-	timeout := time.NewTimer(r.timeout)
-	defer timeout.Stop()
-	for {
-		select {
-		case <-l.done:
-			return l.dir, l.id, l.err
-		case <-ctx.Done():
-			r.mu.Lock()
-			r.leave(key, l)
-			r.mu.Unlock()
-			return nil, nil, fmt.Errorf("%w: %w", wba.ErrFetchFailed, ctx.Err())
-		case <-timeout.C:
-			r.mu.Lock()
-			if l.started {
-				// The download has its own limit, and the timer does not
-				// fire again.
-				r.mu.Unlock()
-				continue
-			}
-			r.leave(key, l)
-			r.mu.Unlock()
-			dir, id, _, err := r.fetcher.Cached(where)
-			if dir == nil && err == nil {
-				err = fmt.Errorf("%w: lookup did not start within %s", wba.ErrFetchFailed, r.timeout)
-			}
-			return dir, id, err
-		}
-	}
-}
-
-// leave takes one request off l, and drops l when it was the last one and l
-// has not started. The caller holds mu.
-func (r *keyResolver) leave(key string, l *lookup) {
-	l.waiters--
-	if l.waiters == 0 && !l.started {
-		delete(r.lookups, key)
-		close(l.abandoned)
-	}
-}
-
-// run hands l to the fetcher once it gets a place of its host and a slot,
-// unless no request waits for it by then.
-func (r *keyResolver) run(key string, where wba.Lookup, l *lookup, name string, host *lookupHost) {
-	defer func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		host.lookups--
-		if host.lookups == 0 {
-			delete(r.hosts, name)
-		}
-	}()
-	select {
-	case host.slots <- struct{}{}:
-		defer func() { <-host.slots }()
-	case <-l.abandoned:
-		return
-	}
-	select {
-	case r.slots <- struct{}{}:
-		defer func() { <-r.slots }()
-	case <-l.abandoned:
-		return
-	}
-	r.mu.Lock()
-	if l.waiters == 0 {
-		// The last request left as the slot came free.
-		r.mu.Unlock()
-		return
-	}
-	l.started = true
-	r.mu.Unlock()
-
-	l.dir, l.id, l.err = r.fetcher.Resolve(context.Background(), where)
-
-	r.mu.Lock()
-	delete(r.lookups, key)
-	r.mu.Unlock()
-	close(l.done)
-}
-
 // sharedNonceStore is a nonce store that handlers share. A request that passes
 // several of them is checked by each, and the first check records its nonces,
 // so at the later checks they count as fresh for that request only; any other
@@ -440,11 +256,7 @@ type recordedNonce struct {
 const recordedNoncesVar = "web_bot_auth.recorded_nonces"
 
 func (s sharedNonceStore) CheckAndRecord(ctx context.Context, scope, nonce string, until time.Time) (bool, error) {
-	// An agent can send a nonce of any length, and its digest has one size. The
-	// digest is in hex because a store that compares without case would confuse
-	// two base64 values.
-	digest := sha256.Sum256([]byte(nonce))
-	nonce = hex.EncodeToString(digest[:])
+	nonce = check.NonceDigest(nonce)
 	key := recordedNonce{s.id, scope, nonce}
 	recorded, _ := caddyhttp.GetVar(ctx, recordedNoncesVar).(map[recordedNonce]bool)
 	if recorded[key] {
@@ -525,26 +337,24 @@ func fromTrustedProxy(r *http.Request) bool {
 // algorithms, and a min_ttl greater than max_ttl, under which every key
 // directory would stay fresh for max_ttl.
 func (h *Handler) Validate() error {
-	switch h.Mode {
-	case "", "observe", "enforce", "require":
-	default:
-		return fmt.Errorf("mode must be observe, enforce or require, not %q", h.Mode)
+	if err := check.Mode(h.Mode); err != nil {
+		return err
 	}
 
 	if err := errors.Join(
-		checkPositive("fetch_timeout", h.FetchTimeout),
-		checkPositive("max_directory_size", h.MaxDirectorySize),
-		checkPositive("ttl", h.TTL),
-		checkPositive("min_ttl", h.MinTTL),
-		checkPositive("max_ttl", h.MaxTTL),
-		checkPositive("negative_ttl", h.NegativeTTL),
-		checkPositive("max_cache_entries", h.MaxCacheEntries),
-		checkPositive("max_concurrent_fetches", h.MaxConcurrentFetches),
-		checkPositive("max_validity", h.MaxValidity),
-		checkPositive("clock_skew", h.ClockSkew),
-		checkPositive("max_signatures", h.MaxSignatures),
-		checkPositive("max_nonces", h.MaxNonces),
-		checkPositive("nonce_store_timeout", h.NonceStoreTimeout),
+		check.Positive("fetch_timeout", h.FetchTimeout),
+		check.Positive("max_directory_size", h.MaxDirectorySize),
+		check.Positive("ttl", h.TTL),
+		check.Positive("min_ttl", h.MinTTL),
+		check.Positive("max_ttl", h.MaxTTL),
+		check.Positive("negative_ttl", h.NegativeTTL),
+		check.Positive("max_cache_entries", h.MaxCacheEntries),
+		check.Positive("max_concurrent_fetches", h.MaxConcurrentFetches),
+		check.Positive("max_validity", h.MaxValidity),
+		check.Positive("clock_skew", h.ClockSkew),
+		check.Positive("max_signatures", h.MaxSignatures),
+		check.Positive("max_nonces", h.MaxNonces),
+		check.Positive("nonce_store_timeout", h.NonceStoreTimeout),
 	); err != nil {
 		return err
 	}
@@ -556,41 +366,10 @@ func (h *Handler) Validate() error {
 		return errors.New("nonce_store_timeout needs nonce_store")
 	}
 
-	// JSON "algorithms": [] decodes to an empty list, which wba would
-	// replace with its default.
-	if h.Algorithms != nil && len(h.Algorithms) == 0 {
-		return errors.New("algorithms must name at least one algorithm")
+	if err := check.Algorithms(h.Algorithms); err != nil {
+		return err
 	}
-	for i, name := range h.Algorithms {
-		switch name {
-		case wba.AlgMLDSA44, wba.AlgEd25519, wba.AlgRSAPSSSHA512, wba.AlgECDSAP256SHA256, wba.AlgECDSAP384SHA384:
-		default:
-			return fmt.Errorf("algorithms must be among ml-dsa-44, ed25519, rsa-pss-sha512, ecdsa-p256-sha256 and ecdsa-p384-sha384, not %q", name)
-		}
-		if slices.Contains(h.Algorithms[:i], name) {
-			return fmt.Errorf("algorithms names %q twice", name)
-		}
-	}
-
-	minTTL, minName := wba.DefaultMinTTL, "the default min_ttl"
-	if h.MinTTL != nil {
-		minTTL, minName = time.Duration(*h.MinTTL), "min_ttl"
-	}
-	maxTTL, maxName := wba.DefaultMaxTTL, "the default max_ttl"
-	if h.MaxTTL != nil {
-		maxTTL, maxName = time.Duration(*h.MaxTTL), "max_ttl"
-	}
-	if minTTL > maxTTL {
-		return fmt.Errorf("%s %s is greater than %s %s", minName, minTTL, maxName, maxTTL)
-	}
-	return nil
-}
-
-func checkPositive[T ~int | ~int64](name string, v *T) error {
-	if v != nil && *v <= 0 {
-		return fmt.Errorf("%s must be positive", name)
-	}
-	return nil
+	return check.TTLs((*time.Duration)(h.MinTTL), (*time.Duration)(h.MaxTTL))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
@@ -628,7 +407,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	res, err := h.verifier.Verify(&v)
 	outcome := wba.OutcomeOf(err).String()
-	reason := reasonOf(err)
+	reason := check.ReasonOf(err)
 	signed := !errors.Is(err, wba.ErrNoSignature)
 	var agent, keyID, label string
 	if err == nil {
@@ -683,7 +462,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 	}
 
-	if status, challenge := blockStatus(h.Mode, err); status != 0 {
+	if status, challenge := check.BlockStatus(h.Mode, err); status != 0 {
 		if challenge {
 			// With the default options, WriteChallenge cannot fail.
 			_ = wba.WriteChallenge(w, wba.ChallengeOptions{})
@@ -741,64 +520,6 @@ func cgiName(header string) string {
 		}
 		return '_'
 	}, header)
-}
-
-// blockStatus returns the status code with which mode blocks a request that
-// the verifier checked with err, and whether the response is a challenge. A zero
-// status lets the request through.
-func blockStatus(mode string, err error) (status int, challenge bool) {
-	outcome := wba.OutcomeOf(err)
-	switch {
-	case outcome == wba.OutcomeInvalid && (mode == "enforce" || mode == "require"):
-		return wba.StatusCode(err), false
-	case outcome == wba.OutcomeUnverified && mode == "require":
-		return http.StatusForbidden, true
-	}
-	return 0, false
-}
-
-// reasonOf returns the short code for why the verifier did not verify a request,
-// given the error it returned: empty when it verified, and other for an error
-// the module does not know.
-func reasonOf(err error) string {
-	switch {
-	case err == nil:
-		return ""
-	case errors.Is(err, wba.ErrNoSignature):
-		return "no_signature"
-	case errors.Is(err, wba.ErrMalformedSignature), errors.Is(err, wba.ErrMalformedSignatureAgent):
-		return "malformed"
-	case errors.Is(err, wba.ErrInsecureTransport):
-		return "insecure_transport"
-	case errors.Is(err, wba.ErrProfile):
-		return "profile"
-	case errors.Is(err, wba.ErrNotYetValid):
-		return "not_yet_valid"
-	case errors.Is(err, wba.ErrExpired):
-		return "expired"
-	case errors.Is(err, wba.ErrValidityTooLong):
-		return "validity_too_long"
-	case errors.Is(err, wba.ErrBadSignature):
-		return "bad_signature"
-	case errors.Is(err, wba.ErrKeyUnknown):
-		return "key_unknown"
-	case errors.Is(err, wba.ErrDiscovery):
-		return "discovery_failed"
-	case errors.Is(err, wba.ErrNonceRequired):
-		return "nonce_required"
-	case errors.Is(err, wba.ErrReplay):
-		return "replay"
-	case errors.Is(err, wba.ErrNonceStore):
-		return "nonce_store"
-	case errors.Is(err, wba.ErrTooManySignatures):
-		return "too_many_signatures"
-	case errors.Is(err, wba.ErrAmbiguous):
-		return "ambiguous"
-	case errors.Is(err, wba.ErrUnsupportedAlgorithm):
-		return "unsupported_algorithm"
-	default:
-		return "other"
-	}
 }
 
 // Interface guards

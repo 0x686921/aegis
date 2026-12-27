@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x686921/aegis/internal/check"
 	"github.com/0x686921/aegis/internal/wba"
 )
 
@@ -82,7 +83,7 @@ func TestConformance(t *testing.T) {
 			alone := httptest.NewRequest(v.method, v.url, strings.NewReader(v.body))
 			alone.Header = r.Header
 			_, err = verifier.Verify(alone)
-			if want := wba.OutcomeOf(err).String() + " " + reasonOf(err); got != want {
+			if want := wba.OutcomeOf(err).String() + " " + check.ReasonOf(err); got != want {
 				t.Errorf("response = %q, but wba alone gives %q", got, want)
 			}
 		})
