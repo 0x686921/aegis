@@ -3,6 +3,8 @@
 package check
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 
@@ -65,4 +67,14 @@ func ReasonOf(err error) string {
 	default:
 		return "other"
 	}
+}
+
+// NonceDigest returns the SHA-256 digest of nonce in lowercase hex, which a
+// nonce store gets in place of the nonce.
+func NonceDigest(nonce string) string {
+	// An agent can send a nonce of any length, and its digest has one size. The
+	// digest is in hex because a store that compares without case would confuse
+	// two base64 values.
+	digest := sha256.Sum256([]byte(nonce))
+	return hex.EncodeToString(digest[:])
 }
