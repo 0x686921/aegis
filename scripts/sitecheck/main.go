@@ -18,7 +18,7 @@ import (
 
 const (
 	title   = "# Aegis"
-	baseURL = "Base URL: https://kauricre.github.io/aegis/"
+	baseURL = "Base URL: https://0x686921.github.io/aegis/"
 )
 
 var (

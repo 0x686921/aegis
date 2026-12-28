@@ -1,4 +1,4 @@
-baseURL: https://kauricre.github.io/aegis/
+baseURL: https://0x686921.github.io/aegis/
 title: Aegis
 locale: en
 enableGitInfo: false
@@ -32,7 +32,7 @@ menu:
       pageRef: /docs
       weight: 1
     - name: GitHub
-      url: https://github.com/kauricre/aegis
+      url: https://github.com/0x686921/aegis
       weight: 2
       params:
         icon: github

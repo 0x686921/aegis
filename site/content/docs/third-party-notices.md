@@ -8,7 +8,7 @@ params:
 
 This site is built with software from other projects. Their notices follow.
 They cover the site only. The notices for Aegis itself are in
-[NOTICE](https://github.com/kauricre/aegis/blob/main/NOTICE).
+[NOTICE](https://github.com/0x686921/aegis/blob/main/NOTICE).
 
 ## Hextra
 
@@ -53,7 +53,7 @@ Copyright (c) Tailwind Labs, Inc.
 
 The search script is [FlexSearch](https://github.com/nextapps-de/flexsearch)
 0.8.143, which comes with Hextra. It is under the Apache License, Version 2.0,
-and a copy of that licence is at [apache-2.0.txt](https://kauricre.github.io/aegis/apache-2.0.txt).
+and a copy of that licence is at [apache-2.0.txt](https://0x686921.github.io/aegis/apache-2.0.txt).
 
 ```text
 FlexSearch.js v0.8.143 (Bundle)
