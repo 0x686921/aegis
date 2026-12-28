@@ -20,6 +20,18 @@ vectors, with method, URL and header lines unmodified, and their keys without pr
 the Apache License, Version 2.0, in [../cloudflare/LICENSE](../cloudflare/LICENSE). The other cases are signed by the
 generator with fixed keys.
 
+## `aegis.json`
+
+One JSON line per case, in corpus order: the case name, its digest, and the outcome and reason that the Caddy module
+gives with its default settings. `TestDifferential` fails when the file differs from what the module gives now.
+`TestDifferentialSocket` in `cmd/aegis-verifier`, which runs only on Linux, sends every case to that program over a
+socket and fails when an answer differs from this file. The command below regenerates it. After a change of the corpus,
+regenerate `crate-0.9.0.json` first, because `TestDifferential` checks it before it writes this file.
+
+```sh
+go test -run 'TestDifferential$' -update .
+```
+
 ## `crate-0.9.0.json`
 
 One JSON line per case, in corpus order: the case name, its digest, whether the crate verifies the request, and the
