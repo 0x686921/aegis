@@ -28,22 +28,18 @@ behind `php_fastcgi`, can read them as one variable: for `Web_Bot_Auth_Agent`,
 the client's `Web-Bot-Auth-Agent` would otherwise reach the app as
 `HTTP_WEB_BOT_AUTH_AGENT`.
 
-Only requests that a `web_bot_auth` with `identity_header` handles lose the
-client's copy. A request that its matcher skips, or that takes a route without
-it, reaches the app with the copy, so put such a `web_bot_auth`, with no
-matcher, in every route that reaches the app. In the `require` example under
-[Modes](../modes/), each of the two `web_bot_auth` directives covers only its own
-route.
+Every route that reaches the app needs a `web_bot_auth` with `identity_header`
+and no matcher: a site-wide one, or one in each `handle` block. One in a
+`handle` block covers only that block, so in the `require` example under
+[Modes](../modes/), both `web_bot_auth` directives need `identity_header`.
 
-That includes `handle_errors`. Caddy refuses some requests itself and runs
-`handle_errors` for them without the site's `web_bot_auth`, so a
-`handle_errors` block that proxies to the app needs its own `web_bot_auth` with
-`identity_header`. That one checks a request again that the site's
-`web_bot_auth` has already checked, so it needs the site's other `web_bot_auth`
-settings too, such as `allowed_hosts`, `max_nonces` or `nonce_store`, or a
-request that the site refused can get `verified` there. Without the site's
-`mode`, such a block also passes on to the app the requests that the site
-blocked, unless a matcher on its `reverse_proxy` keeps them out.
+That includes `handle_errors`. A `handle_errors` block that proxies to the app
+needs its own `web_bot_auth` with `identity_header` and with the site's other
+settings, such as `allowed_hosts`, `max_nonces` or `nonce_store`. Keep the
+requests that the site blocked away from the app with a matcher on
+`{web_bot_auth.outcome}` at the block's `reverse_proxy`. Setting the site's
+`mode` there does that too, but a blocked request then gets only the status
+code and no page from the block.
 
 The header is removed before the signature is checked, so a signature that
 covers it never verifies. Pick a name that agents do not send, never
