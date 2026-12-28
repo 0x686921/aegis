@@ -19,7 +19,10 @@ import (
 	"github.com/kauricre/aegis/internal/wba"
 )
 
-const crateFile = "testdata/differential/crate-0.9.0.json"
+const (
+	crateFile = "testdata/differential/crate-0.9.0.json"
+	aegisFile = "testdata/differential/aegis.json"
+)
 
 // crateDifferences are the cases of corpusFile where Aegis, with the
 // crate-like settings of runCorpus, and Cloudflare's web-bot-auth crate 0.9.0
@@ -84,10 +87,19 @@ type crateResult struct {
 	Error  string `json:"error"`
 }
 
+// aegisResult is one line of aegisFile.
+type aegisResult struct {
+	Name    string `json:"name"`
+	Digest  string `json:"digest"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason"`
+}
+
 // TestDifferential checks every request of corpusFile with Aegis twice and
 // compares the answers with those of Cloudflare's web-bot-auth crate 0.9.0 in
 // crateFile. Every difference must be explained by crateDifferences or
-// defaultDifferences, and every entry of both must still explain one.
+// defaultDifferences, and every entry of both must still explain one. The
+// answers with default settings must be those in aegisFile.
 func TestDifferential(t *testing.T) {
 	var cases []corpusCase
 	readJSON(t, corpusFile, &cases)
@@ -99,6 +111,7 @@ func TestDifferential(t *testing.T) {
 	if t.Failed() {
 		return
 	}
+	checkAegisFile(t, cases, defaults)
 
 	var agree, differ, defaultDiffer int
 	for _, c := range cases {
@@ -200,6 +213,38 @@ func readCrateResults(t *testing.T, cases []corpusCase) map[string]crateResult {
 		t.Fatalf("%s answers %d cases and the corpus has %d, regenerate it", crateFile, len(results), len(cases))
 	}
 	return results
+}
+
+// checkAegisFile checks that aegisFile holds answers, one line per case in
+// their order. With -update it writes the file.
+func checkAegisFile(t *testing.T, cases []corpusCase, answers map[string]string) {
+	t.Helper()
+	var b []byte
+	for _, c := range cases {
+		if answers[c.Name] == "" {
+			t.Fatalf("no answer for %q with default settings, run TestDifferential with all its subtests", c.Name)
+		}
+		outcome, reason, _ := strings.Cut(answers[c.Name], " ")
+		b = append(b, mustJSON(t, aegisResult{c.Name, c.Digest, outcome, reason})...)
+		b = append(b, '\n')
+	}
+	if *updateCorpus {
+		writeFile(t, aegisFile, b)
+		return
+	}
+	old, err := os.ReadFile(aegisFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := strings.Split(string(old), "\n"), strings.Split(string(b), "\n")
+	if len(got) != len(want) {
+		t.Fatalf("%s has %d lines, want %d, run go test -run 'TestDifferential$' -update", aegisFile, len(got)-1, len(want)-1)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d of %s is %s, and Aegis gives %s", i+1, aegisFile, got[i], want[i])
+		}
+	}
 }
 
 // runCorpus sends every case through the Caddy handler and returns its
