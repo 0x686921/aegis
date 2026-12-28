@@ -27,9 +27,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/TecharoHQ/samesame"
 	"github.com/0x686921/aegis/internal/check"
 	"github.com/0x686921/aegis/internal/wba"
+	"github.com/TecharoHQ/samesame"
 )
 
 // testTimeout is how long a test waits for something that must happen.
