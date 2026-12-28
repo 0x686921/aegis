@@ -19,6 +19,12 @@ section for that version. Merging the pull request tags the release.
 
 ### Fixed
 
+## [0.4.1] - 2026-12-28
+
+### Changed
+
+- Versions up to v0.4.0 are now retracted, so Go warns about them and picks v0.4.1 or later when a build names no version. Aegis itself works as in v0.4.0. [#59](https://github.com/0x686921/aegis/pull/59)
+
 ## [0.4.0] - 2026-12-28
 
 ### Changed
