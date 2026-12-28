@@ -89,29 +89,10 @@ func NewKeyResolver(opts wba.FetcherOptions) *KeyResolver {
 
 func (r *KeyResolver) Resolve(ctx context.Context, where wba.Lookup) (*wba.Directory, *url.URL, error) {
 	key := where.Key()
-	r.mu.Lock()
-	// A started lookup leaves r.lookups only after the fetcher has cached its
-	// result, so with mu held a request cannot miss both.
-	if dir, id, final, err := r.fetcher.Cached(where); final {
-		r.mu.Unlock()
+	l, dir, id, err := r.join(key, where)
+	if l == nil {
 		return dir, id, err
 	}
-	l := r.lookups[key]
-	if l == nil {
-		l = &lookup{abandoned: make(chan struct{}), done: make(chan struct{})}
-		r.lookups[key] = l
-		// All URLs of a lookup are on one host.
-		name := where.URLs[0].Hostname()
-		host := r.hosts[name]
-		if host == nil {
-			host = &lookupHost{slots: make(chan struct{}, r.hostShare)}
-			r.hosts[name] = host
-		}
-		host.lookups++
-		go r.run(key, where, l, name, host)
-	}
-	l.waiters++
-	r.mu.Unlock()
 
 	timeout := time.NewTimer(r.timeout)
 	defer timeout.Stop()
@@ -141,6 +122,36 @@ func (r *KeyResolver) Resolve(ctx context.Context, where wba.Lookup) (*wba.Direc
 			return dir, id, err
 		}
 	}
+}
+
+// join adds one request to the lookup of where, whose key is key, and starts
+// the lookup when there is none. The lookup is nil when the fetcher has the
+// answer cached, which join then returns.
+func (r *KeyResolver) join(key string, where wba.Lookup) (*lookup, *wba.Directory, *url.URL, error) {
+	r.mu.Lock()
+	// A server can recover a panic of one request, which must not leave mu held.
+	defer r.mu.Unlock()
+	// A started lookup leaves r.lookups only after the fetcher has cached its
+	// result, so with mu held a request cannot miss both.
+	if dir, id, final, err := r.fetcher.Cached(where); final {
+		return nil, dir, id, err
+	}
+	l := r.lookups[key]
+	if l == nil {
+		l = &lookup{abandoned: make(chan struct{}), done: make(chan struct{})}
+		r.lookups[key] = l
+		// All URLs of a lookup are on one host.
+		name := where.URLs[0].Hostname()
+		host := r.hosts[name]
+		if host == nil {
+			host = &lookupHost{slots: make(chan struct{}, r.hostShare)}
+			r.hosts[name] = host
+		}
+		host.lookups++
+		go r.run(key, where, l, name, host)
+	}
+	l.waiters++
+	return l, nil, nil, nil
 }
 
 // leave takes one request off l, and drops l when it was the last one and l
