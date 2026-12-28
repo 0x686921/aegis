@@ -273,34 +273,30 @@ func (s sharedNonceStore) CheckAndRecord(ctx context.Context, scope, nonce strin
 	return fresh, err
 }
 
-// options returns wba's options for the settings, and the size of the
-// nonce store. An absent setting stays zero, which wba replaces with its
-// own default.
-func (h *Handler) options() (fetcher wba.FetcherOptions, verifier wba.VerifierOptions, nonceStoreSize int) {
-	return wba.FetcherOptions{
+// settings returns the handler's settings that also apply outside Caddy.
+func (h *Handler) settings() check.Settings {
+	return check.Settings{
 		AllowedHosts:         h.AllowedHosts,
-		Timeout:              time.Duration(deref(h.FetchTimeout)),
-		MaxBodySize:          deref(h.MaxDirectorySize),
-		TTL:                  time.Duration(deref(h.TTL)),
-		MinTTL:               time.Duration(deref(h.MinTTL)),
-		MaxTTL:               time.Duration(deref(h.MaxTTL)),
-		NegativeTTL:          time.Duration(deref(h.NegativeTTL)),
-		MaxCacheEntries:      deref(h.MaxCacheEntries),
-		MaxConcurrentFetches: deref(h.MaxConcurrentFetches),
-	}, wba.VerifierOptions{
-		MaxValidity:   time.Duration(deref(h.MaxValidity)),
-		ClockSkew:     time.Duration(deref(h.ClockSkew)),
-		MaxSignatures: deref(h.MaxSignatures),
-		Algorithms:    h.Algorithms,
-	}, deref(h.MaxNonces)
+		FetchTimeout:         (*time.Duration)(h.FetchTimeout),
+		MaxDirectorySize:     h.MaxDirectorySize,
+		TTL:                  (*time.Duration)(h.TTL),
+		MinTTL:               (*time.Duration)(h.MinTTL),
+		MaxTTL:               (*time.Duration)(h.MaxTTL),
+		NegativeTTL:          (*time.Duration)(h.NegativeTTL),
+		MaxCacheEntries:      h.MaxCacheEntries,
+		MaxConcurrentFetches: h.MaxConcurrentFetches,
+		MaxValidity:          (*time.Duration)(h.MaxValidity),
+		ClockSkew:            (*time.Duration)(h.ClockSkew),
+		MaxSignatures:        h.MaxSignatures,
+		Algorithms:           h.Algorithms,
+		MaxNonces:            h.MaxNonces,
+	}
 }
 
-func deref[T any](p *T) T {
-	if p == nil {
-		var zero T
-		return zero
-	}
-	return *p
+// options returns wba's options for the settings, and the size of the
+// nonce store.
+func (h *Handler) options() (fetcher wba.FetcherOptions, verifier wba.VerifierOptions, nonceStoreSize int) {
+	return h.settings().Options()
 }
 
 // clientScheme returns the scheme the client used, which wba uses to
@@ -342,18 +338,7 @@ func (h *Handler) Validate() error {
 	}
 
 	if err := errors.Join(
-		check.Positive("fetch_timeout", h.FetchTimeout),
-		check.Positive("max_directory_size", h.MaxDirectorySize),
-		check.Positive("ttl", h.TTL),
-		check.Positive("min_ttl", h.MinTTL),
-		check.Positive("max_ttl", h.MaxTTL),
-		check.Positive("negative_ttl", h.NegativeTTL),
-		check.Positive("max_cache_entries", h.MaxCacheEntries),
-		check.Positive("max_concurrent_fetches", h.MaxConcurrentFetches),
-		check.Positive("max_validity", h.MaxValidity),
-		check.Positive("clock_skew", h.ClockSkew),
-		check.Positive("max_signatures", h.MaxSignatures),
-		check.Positive("max_nonces", h.MaxNonces),
+		h.settings().Positive(),
 		check.Positive("nonce_store_timeout", h.NonceStoreTimeout),
 	); err != nil {
 		return err
