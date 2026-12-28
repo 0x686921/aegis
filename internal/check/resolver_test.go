@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 func TestDownloadSlotsPerHost(t *testing.T) {

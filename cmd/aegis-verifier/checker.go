@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kauricre/aegis/internal/check"
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/check"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 // tweakFetcher, when set, changes the options of the fetcher that downloads

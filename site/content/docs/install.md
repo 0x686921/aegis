@@ -10,7 +10,7 @@ Build Caddy with the module using [xcaddy](https://github.com/caddyserver/xcaddy
 and Go 1.27 or later:
 
 ```sh
-go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/kauricre/aegis
+go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/0x686921/aegis
 ```
 
 This writes a `caddy` binary to the current directory. Aegis needs Caddy
@@ -20,7 +20,7 @@ otherwise.
 To test changes that are merged but not released, build from `main`:
 
 ```sh
-go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/kauricre/aegis@main
+go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/0x686921/aegis@main
 ```
 
 Replace `main` with a commit hash to build one specific merge.

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 // The files of the differential test in the root of the repository, whose

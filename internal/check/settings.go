@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 // Settings are the settings of the Caddy module that also apply outside Caddy,

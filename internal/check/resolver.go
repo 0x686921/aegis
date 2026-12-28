@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 // KeyResolver looks up key directories with wba's fetcher and limits the

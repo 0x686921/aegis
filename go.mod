@@ -1,4 +1,4 @@
-module github.com/kauricre/aegis
+module github.com/0x686921/aegis
 
 go 1.27.0
 

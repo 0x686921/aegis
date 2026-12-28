@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kauricre/aegis/internal/check"
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/check"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 func TestConformance(t *testing.T) {

@@ -24,11 +24,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x686921/aegis/internal/wba"
 	"github.com/TecharoHQ/samesame"
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
-	"github.com/kauricre/aegis/internal/wba"
 	"github.com/yaronf/httpsign"
 )
 

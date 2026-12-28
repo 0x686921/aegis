@@ -12,7 +12,7 @@ const validLLMS = `# Aegis
 
 > Summary.
 
-Base URL: https://kauricre.github.io/aegis/
+Base URL: https://0x686921.github.io/aegis/
 
 ## Get started
 
@@ -65,7 +65,7 @@ func TestCheck(t *testing.T) {
 		{
 			"llms.txt has no Base URL",
 			func(s map[string]string) {
-				s["llms.txt"] = strings.Replace(validLLMS, "Base URL: https://kauricre.github.io/aegis/\n", "", 1)
+				s["llms.txt"] = strings.Replace(validLLMS, "Base URL: https://0x686921.github.io/aegis/\n", "", 1)
 			},
 			[]string{"llms.txt: no Base URL line"},
 		},

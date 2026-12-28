@@ -23,7 +23,7 @@ var versionRE = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][
 
 // entryRE matches an entry: one line that ends with a link to the pull
 // request that made the change.
-var entryRE = regexp.MustCompile(`^- .+ \[#[0-9]+\]\(https://github\.com/kauricre/aegis/pull/[0-9]+\)$`)
+var entryRE = regexp.MustCompile(`^- .+ \[#[0-9]+\]\(https://github\.com/0x686921/aegis/pull/[0-9]+\)$`)
 
 func main() {
 	if len(os.Args) != 2 {

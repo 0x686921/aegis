@@ -17,7 +17,7 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race ./...
-      - run: go run github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7 build --with github.com/kauricre/aegis=.
+      - run: go run github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7 build --with github.com/0x686921/aegis=.
       - run: for f in examples/*.caddyfile; do ./caddy validate --config "$f"; done
 
   release:
@@ -41,4 +41,4 @@ jobs:
           git push origin "v$version"
           # Requesting the version by name makes the proxy add it to its version
           # list, which @latest reads; otherwise that list can lag behind the tag.
-          curl -fsS "https://proxy.golang.org/github.com/kauricre/aegis/@v/v$version.info"
+          curl -fsS "https://proxy.golang.org/github.com/0x686921/aegis/@v/v$version.info"

@@ -11,7 +11,7 @@ Build Caddy with the module using [xcaddy](https://github.com/caddyserver/xcaddy
 and Go 1.27 or later:
 
 ```sh
-go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/kauricre/aegis
+go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/0x686921/aegis
 ```
 
 This writes a `caddy` binary to the current directory. Aegis needs Caddy
@@ -21,7 +21,7 @@ otherwise.
 To test changes that are merged but not released, build from `main`:
 
 ```sh
-go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/kauricre/aegis@main
+go run github.com/caddyserver/xcaddy/cmd/xcaddy@latest build --with github.com/0x686921/aegis@main
 ```
 
 Replace `main` with a commit hash to build one specific merge.
@@ -53,17 +53,17 @@ requests from OpenAI's agent go to the app at `app:8080` and all others to
 [Anubis](https://github.com/TecharoHQ/anubis) at `anubis:8923`. The
 `header_up` line passes the client's IP to Anubis, as Anubis's Caddy docs
 show. To try Aegis without an app or Anubis, see
-[Check the setup](https://kauricre.github.io/aegis/docs/check-the-setup/).
+[Check the setup](https://0x686921.github.io/aegis/docs/check-the-setup/).
 
 Signatures verify only on requests that reach Caddy over HTTPS. Over plain
 HTTP, a signed request gets `invalid` with reason `insecure_transport`; for a
 server in front of Caddy that ends HTTPS, see
-[Caddy behind another HTTPS server](https://kauricre.github.io/aegis/docs/behind-another-https-server/).
+[Caddy behind another HTTPS server](https://0x686921.github.io/aegis/docs/behind-another-https-server/).
 
 Aegis verifies signatures made with these keys: Ed25519, ML-DSA-44, RSA-PSS
 SHA-512 with 2048 to 8192 bits, ECDSA P-256 and ECDSA P-384. By default it
 accepts only ML-DSA-44 and Ed25519, as Cloudflare's `web-bot-auth` crate
-does; the others need [`algorithms`](https://kauricre.github.io/aegis/docs/signatures-and-algorithms/). An ML-DSA-44
+does; the others need [`algorithms`](https://0x686921.github.io/aegis/docs/signatures-and-algorithms/). An ML-DSA-44
 key is a JWK with `"kty":"AKP"` and `"alg":"ML-DSA-44"`. Aegis ignores any
 other key in a key directory, such as an ML-DSA-65 key, so a signature made
 with it gets `unverified` with reason `key_unknown`.
@@ -72,22 +72,22 @@ with it gets `unverified` with reason `key_unknown`.
 trust: anyone who serves a key directory over HTTPS can sign requests that get
 `verified`. Grant access by the full `{web_bot_auth.agent}`, as here. Route on
 `verified` alone, as `require` does, only where any agent may have access.
-[`allowed_hosts`](https://kauricre.github.io/aegis/docs/settings/) limits the hosts Aegis downloads key directories
+[`allowed_hosts`](https://0x686921.github.io/aegis/docs/settings/) limits the hosts Aegis downloads key directories
 from, but a key directory at any URL on a listed host counts, so it does not
 pin an agent.
 
 ## Documentation
 
-The full documentation is at <https://kauricre.github.io/aegis/>: modes,
+The full documentation is at <https://0x686921.github.io/aegis/>: modes,
 settings, placeholders, replay protection, running Caddy behind another HTTPS
 server, and logs.
 
 Each page has a Markdown version at the same URL with `index.md` added, and
-<https://kauricre.github.io/aegis/llms.txt> lists them for AI agents.
+<https://0x686921.github.io/aegis/llms.txt> lists them for AI agents.
 
 ## License
 
-Copyright (C) 2026 kauricre. AGPL-3.0. See [LICENSE](LICENSE).
+Copyright (C) 2026 0x686921. AGPL-3.0. See [LICENSE](LICENSE).
 
 The verification code in `internal/wba` is copied from
 [samesame](https://github.com/TecharoHQ/samesame) v1.0.0, which is AGPL-3.0,

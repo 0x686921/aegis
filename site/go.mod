@@ -1,4 +1,4 @@
-module github.com/kauricre/aegis/site
+module github.com/0x686921/aegis/site
 
 go 1.27.5
 

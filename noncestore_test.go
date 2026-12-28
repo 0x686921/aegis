@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x686921/aegis/internal/wba"
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
-	"github.com/kauricre/aegis/internal/wba"
 )
 
 func init() {
