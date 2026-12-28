@@ -15,6 +15,8 @@ section for that version. Merging the pull request tags the release.
 
 ### Changed
 
+- The module path is now `github.com/0x686921/aegis`, because the GitHub account has a new name. Build Caddy with `xcaddy build --with github.com/0x686921/aegis`; the old path works only for versions up to v0.3.3.
+
 ### Deprecated
 
 ### Fixed
