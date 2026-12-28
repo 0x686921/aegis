@@ -266,6 +266,37 @@ func TestAnswersWithoutDownloadSlot(t *testing.T) {
 	}
 }
 
+func TestPanicInALookupCostsThatLookupOnly(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(serveEmptyDirectory))
+	t.Cleanup(srv.Close)
+	var panicked atomic.Bool
+	r := newTestResolver(t, wba.FetcherOptions{Now: func() time.Time {
+		if !panicked.Swap(true) {
+			panic("clock")
+		}
+		return time.Now()
+	}})
+	where := lookupOf(t, srv.URL+"/keys")
+	func() {
+		defer func() {
+			if v := recover(); v != "clock" {
+				t.Errorf("the first lookup panicked with %v, want the panic of the clock", v)
+			}
+		}()
+		_, _, _ = r.Resolve(t.Context(), where)
+	}()
+
+	select {
+	case err := <-resolveInBackground(t.Context(), r, where):
+		if err != nil {
+			t.Errorf("the lookup after the panic: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lookup after the panic still waits after 5s")
+	}
+	waitUntilIdle(t, r)
+}
+
 // fillDownloadSlots takes every slot of r until release is called or the test
 // ends. Unlike a download, which fetch_timeout ends, it can hold them for any
 // time.
