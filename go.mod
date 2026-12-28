@@ -177,3 +177,6 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	howett.net/plist v1.0.0 // indirect
 )
+
+// Use v0.4.1 or later.
+retract [v0.1.0, v0.4.0]
