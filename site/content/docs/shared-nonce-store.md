@@ -8,9 +8,10 @@ params:
 
 `nonce_store` keeps the nonces in a module of the `http.web_bot_auth.nonce_stores`
 namespace, such as one backed by Redis, in place of this instance's memory.
-Every instance that uses the same store sees the same nonces, so a replay gets
-`replay` whichever instance receives it. Aegis ships no store. Each one is a
-separate Caddy module that you build in, and its own docs list its settings.
+Every instance that uses the same store sees the same nonces, so a request that
+repeats a nonce gets `replay` whichever instance receives it. Aegis ships no
+store. Each one is a separate Caddy module that you build in, and its own docs
+list its settings.
 
 ```caddyfile
 web_bot_auth {
@@ -28,7 +29,7 @@ so setting both fails config load. So does `nonce_store_timeout` without
 Directives share nonces by store. Directives whose `nonce_store` modules report
 the same key, which each module defines, read and write the same nonces, and a
 request that several of them check is not a replay of itself, as with memory.
-A directive with `nonce_store` and one without remember separate nonces. A
+Set the same `nonce_store` in all directives of an instance, or in none. A
 config reload keeps the nonces of a store that holds them outside Caddy, and
 the in-memory nonces of directives without `nonce_store` stay as
 [Replay protection](../replay-protection/) says.
@@ -42,9 +43,8 @@ gets `replay` for every one.
 
 When the store returns an error or does not answer within
 `nonce_store_timeout`, a request whose signature verifies and has a nonce gets
-`unverified` with reason `nonce_store`. A correctly signed request without a
-nonce never reaches the store and still gets `verified`. The mode treats
-`nonce_store` as any other `unverified` outcome:
+`unverified` with reason `nonce_store`. The mode treats `nonce_store` as any
+other `unverified` outcome:
 
 | Mode | Correctly signed request with a nonce while the store fails |
 |---|---|
