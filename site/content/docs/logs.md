@@ -58,6 +58,18 @@ example.com {
 }
 ```
 
-The filter covers only the access log. At `debug` level, Caddy's error log
-also records each request that `web_bot_auth` blocks, with its headers,
-including `Signature`.
+The filter covers only the access log. Caddy's default log can hold request
+headers too, so give it the same filter in the global options:
+
+```caddyfile
+{
+	log {
+		format filter {
+			request>headers>Signature delete
+		}
+	}
+}
+```
+
+The log for the module above needs no filter, because it never holds a
+`Signature` header value.
