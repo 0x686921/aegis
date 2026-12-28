@@ -21,7 +21,7 @@ import (
 	"github.com/0x686921/aegis/internal/wba"
 )
 
-var updateCorpus = flag.Bool("update", false, "rewrite testdata/differential/corpus.json from the generator")
+var updateCorpus = flag.Bool("update", false, "rewrite testdata/differential/corpus.json from the generator, or aegis.json from the Caddy module's answers")
 
 const corpusFile = "testdata/differential/corpus.json"
 
