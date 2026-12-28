@@ -68,8 +68,9 @@ not know or names twice. In JSON config, the settings are fields of the
 module's own settings: `"nonce_store": {"store": "<name>", ...}`.
 
 A stale key directory is downloaded again when a signed request names it.
-While those downloads fail or cannot start, Aegis keeps using the stale
-directory, so `max_ttl` does not limit how long a key keeps verifying.
+`max_ttl` is not a cut-off for an agent's keys. To stop admitting an agent at
+once, take its `{web_bot_auth.agent}` out of the routes that admit it. A route
+that admits every `verified` request has to name the agents it admits instead.
 
 Aegis remembers up to `max_cache_entries` agents, or fewer when they reach the
 64 MiB limit described below, and a signed request that
@@ -87,13 +88,10 @@ without a cached key directory, such as a new agent, gets `unverified` with
 reason `discovery_failed`. Once the lookup has started, the request waits for
 its result, which takes at most `fetch_timeout` for each download. A request
 also stops waiting when its client disconnects, and a lookup that no request
-waits for any more is dropped before it starts. A started lookup counts until
-it is answered, also once no request waits for it.
+waits for any more is dropped before it starts.
 
 With a `max_concurrent_fetches` of 2 or more, the quarter per host name keeps
-one slow host from holding up the lookups on other hosts. Lookups on many hosts
-can still fill all of `max_concurrent_fetches`, and other requests that need a
-download then wait as described above.
+one slow host from holding up the lookups on other hosts.
 
 All `web_bot_auth` directives with the same key discovery settings, in any
 site, share one cache of downloaded key directories. Those settings are
@@ -116,38 +114,28 @@ Anyone who serves a key directory from a public HTTPS host can therefore sign
 requests that get `verified`. To trust only some agents, match the full
 `{web_bot_auth.agent}` in routes.
 
-Each distinct key URL that agents name costs a download. Aegis caches each
-`Signature-Agent` value it has looked up as an entry of its own, so the same
-value is downloaded again only once its key directory goes stale or, after a
-failure, once the wait that `negative_ttl` sets has passed, and two values
-that differ in path or query are downloaded separately. A value that names
-only an origin can cost two downloads, of the well-known URL and then of the
-origin itself, and its well-known URL is downloaded once for each query such a
-value carries. One host can therefore receive as many downloads as distinct
-URLs are named on it. In all, at most `max_concurrent_fetches` downloads run
-at once and at most `max_cache_entries` values are cached; when the cache is
-full, each new value pushes out another, preferring one whose downloads have
-only failed, then one that is stale and not waiting after a failure. Each
-cache also holds at most 64 MiB, by an estimate of what each key directory takes
-in memory. Caddy's memory can grow by more than twice that, because Go frees
-memory with a delay. When the cache goes over the limit, Aegis first drops values
-whose downloads have only failed, then the largest key directories, so agents
-with many or large keys push out each other. An
-agent with one Ed25519 key counts as about 2 KiB, and one with 32 ML-DSA-44 keys
-as about 185 KiB. No setting changes this limit. A value dropped from a full
-cache is downloaded again when a signed request names it, also before the wait
-after a failure has passed.
-`allowed_hosts` is the setting that limits which hosts Aegis contacts.
+Aegis caches each `Signature-Agent` value it has looked up. It downloads a
+cached value again only once its key directory is stale or, after a failure,
+once the wait that `negative_ttl` sets has passed. A value that names only an
+origin can need two downloads, of the well-known URL and then of the origin
+itself. In all, at most `max_concurrent_fetches` downloads run at once and at
+most `max_cache_entries` values are cached. Each cache also holds at most
+64 MiB, by an estimate of what each key directory takes in memory, and no
+setting changes this limit. An agent with one Ed25519 key counts as about
+2 KiB. Plan more than twice the limit in memory for each cache, because Go
+frees memory with a delay.
+
+If agents that usually get `verified` get `discovery_failed` on a busy site,
+raise `max_concurrent_fetches` or `max_cache_entries`, or set
+`allowed_hosts` when only some hosts matter.
 
 `allowed_hosts` limits discovery to the listed hosts. A correctly signed
 request from an agent on any other host gets `unverified` with reason
 `discovery_failed`, and Aegis never contacts that host. On a listed host, a
 key directory at any URL counts, because an agent may name any URL as its key
-directory, also a path where the host's users publish files: `allowed_hosts
-chatgpt.com` admits more than ChatGPT's agent. To pin an agent, match its full
-`{web_bot_auth.agent}` in routes. That value has no query, so key directories
-on one host and path that differ only in the query have the same value, and a
-match admits all of them. Write each host of the agent's
+directory. To pin an agent, match its full `{web_bot_auth.agent}` in routes.
+That value has no query. Match only a URL where the agent's operator controls
+everything that is served. In `allowed_hosts`, write each host of the agent's
 `Signature-Agent` value in lowercase, with the port only when it is not 443.
 
 ```caddyfile
