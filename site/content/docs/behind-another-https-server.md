@@ -23,7 +23,7 @@ A re-encrypting front server must:
 
 - keep the client's `Host` header, which signatures cover;
 - send SNI, or Caddy needs the `default_sni` global option to pick a certificate;
-- redirect clients that use plain HTTP to HTTPS, instead of forwarding their requests to Caddy over HTTPS, which would make a signature sent in plaintext verify.
+- redirect clients that use plain HTTP to HTTPS, instead of forwarding their requests to Caddy over HTTPS.
 
 With TLS passthrough, Caddy needs certificates for the site's names, so the
 front server must also pass Caddy's ACME challenges through, unless Caddy uses
@@ -59,32 +59,26 @@ plain-HTTP requests to HTTPS. For a front server that reaches Caddy over a Unix
 socket, use `trusted_proxies_unix` instead.
 
 Use this only when nobody can watch the hop from the front server to Caddy,
-best with both on the same machine. Signatures cross that hop in plaintext, and
-anyone who reads them there can replay them, within the limits of
-[replay protection](../replay-protection/).
+best with both on the same machine. Otherwise, use re-encryption or TLS
+passthrough. What to set against replayed signatures is under
+[Replay protection](../replay-protection/).
 
 `trusted_proxies` is not specific to `web_bot_auth`: `reverse_proxy` and the
-client IP also trust headers from the peers it holds. In turn, each of those
-peers can make a signature sent over plain HTTP count as HTTPS, so each must set
-`X-Forwarded-Proto` itself, replacing any value from the client.
+client IP also trust headers from the peers it holds. List only front servers
+that set `X-Forwarded-Proto` themselves, replacing any value from the client.
 
-Set `trusted_proxies_strict` beside `trusted_proxies`, for the client IP.
-Without it, Caddy takes the leftmost address in `X-Forwarded-For`, which the
-client controls: a client that sends `X-Forwarded-For: 127.0.0.1` is logged as
-`127.0.0.1`. With it, Caddy reads the header from the right and takes the first
-address that `trusted_proxies` does not hold. That address is the client's only
-when each front server adds the address of its own peer at the end of
-`X-Forwarded-For`, or replaces the header: a front server that passes the
-client's header on unchanged leaves the client's own value at the end. The
-option changes only the client IP, not how `web_bot_auth` reads
-`X-Forwarded-Proto`.
+Set `trusted_proxies_strict` beside `trusted_proxies`, for the client IP. Caddy
+then reads `X-Forwarded-For` from the right and takes the first address that
+`trusted_proxies` does not hold. Each front server must add the address of its
+own peer at the end of `X-Forwarded-For`, or replace the header. The option
+changes only the client IP, not how `web_bot_auth` reads `X-Forwarded-Proto`.
 
 ## Front server config
 
 | Front server | Re-encryption or TLS passthrough | Plain HTTP to Caddy |
 |---|---|---|
 | nginx | `proxy_pass https://<caddy>;` with `proxy_set_header Host $host;`, `proxy_ssl_server_name on;` and `proxy_ssl_name $host;`. Passthrough: the `stream` module with `ssl_preread on;` | `proxy_pass http://<caddy>;` with no path after the address, `proxy_set_header Host $host;`, `proxy_set_header X-Forwarded-Proto $scheme;` and `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` |
-| HAProxy | `ssl` on the `server` line; HAProxy 3.4 sends the request's host as SNI by default. Passthrough: `mode tcp`, routing on `req.ssl_sni` | `http-request set-header X-Forwarded-Proto %[ssl_fc,iif(https,http)]`, not `add-header X-Forwarded-Proto https if { ssl_fc }`, which keeps a client's own value on plain-HTTP listeners; and `option forwardfor`, not `option forwardfor if-none`, which keeps a client's own `X-Forwarded-For` |
+| HAProxy | `ssl` on the `server` line; HAProxy 3.4 sends the request's host as SNI by default. Passthrough: `mode tcp`, routing on `req.ssl_sni` | `http-request set-header X-Forwarded-Proto %[ssl_fc,iif(https,http)]`, not `add-header X-Forwarded-Proto https if { ssl_fc }`; and `option forwardfor`, not `option forwardfor if-none` |
 | Traefik | Passthrough: a TCP router with `tls.passthrough: true` | Nothing: by default, Traefik sets `X-Forwarded-Proto` and `X-Forwarded-For` and removes the client's values |
 | Cloudflare | SSL/TLS encryption mode "Full (strict)" | Not "Flexible": see below |
 | Cloudflare Tunnel | An `https://` service with `matchSNItoHost: true` under `originRequest` | An `http://127.0.0.1:<port>` service, with `trusted_proxies static 127.0.0.1/32` and `trusted_proxies_strict`; Cloudflare adds the client's address at the end of `X-Forwarded-For`. Do not set `httpHostHeader` |
