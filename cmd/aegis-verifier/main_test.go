@@ -15,7 +15,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 // runAs names the environment variable that makes the test binary run something

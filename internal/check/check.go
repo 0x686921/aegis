@@ -8,7 +8,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/kauricre/aegis/internal/wba"
+	"github.com/0x686921/aegis/internal/wba"
 )
 
 // BlockStatus returns the status code with which mode blocks a request that

@@ -225,7 +225,7 @@ func TestNoCaddyImport(t *testing.T) {
 		t.Fatalf("go list: %v\n%s", err, stderr.String())
 	}
 	deps := strings.Fields(string(out))
-	if !slices.Contains(deps, "github.com/kauricre/aegis/internal/wba") {
+	if !slices.Contains(deps, "github.com/0x686921/aegis/internal/wba") {
 		t.Fatalf("dependencies = %q, want internal/wba among them", deps)
 	}
 	for _, dep := range deps {

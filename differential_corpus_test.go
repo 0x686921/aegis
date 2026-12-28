@@ -17,8 +17,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/0x686921/aegis/internal/wba"
 	"github.com/dunglas/httpsfv"
-	"github.com/kauricre/aegis/internal/wba"
 )
 
 var updateCorpus = flag.Bool("update", false, "rewrite testdata/differential/corpus.json from the generator, or aegis.json from the Caddy module's answers")

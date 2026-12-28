@@ -22,7 +22,7 @@ Intro.
 
 ### Added
 
-- New directive. [#3](https://github.com/kauricre/aegis/pull/3)
+- New directive. [#3](https://github.com/0x686921/aegis/pull/3)
 
 ### Changed
 
@@ -30,13 +30,13 @@ Intro.
 
 ### Fixed
 
-- Fixed a bug. [#4](https://github.com/kauricre/aegis/pull/4)
+- Fixed a bug. [#4](https://github.com/0x686921/aegis/pull/4)
 
 ## [1.0.0] - 2026-10-24
 
 ### Added
 
-- First release. [#1](https://github.com/kauricre/aegis/pull/1)
+- First release. [#1](https://github.com/0x686921/aegis/pull/1)
 `,
 			version: "1.1.0",
 			want: `# Changelog
@@ -57,17 +57,17 @@ Intro.
 
 ### Added
 
-- New directive. [#3](https://github.com/kauricre/aegis/pull/3)
+- New directive. [#3](https://github.com/0x686921/aegis/pull/3)
 
 ### Fixed
 
-- Fixed a bug. [#4](https://github.com/kauricre/aegis/pull/4)
+- Fixed a bug. [#4](https://github.com/0x686921/aegis/pull/4)
 
 ## [1.0.0] - 2026-10-24
 
 ### Added
 
-- First release. [#1](https://github.com/kauricre/aegis/pull/1)
+- First release. [#1](https://github.com/0x686921/aegis/pull/1)
 `,
 		},
 		{
@@ -78,7 +78,7 @@ Intro.
 
 ### Added
 
-- First release. [#1](https://github.com/kauricre/aegis/pull/1)
+- First release. [#1](https://github.com/0x686921/aegis/pull/1)
 
 ### Changed
 
@@ -103,7 +103,7 @@ Intro.
 
 ### Added
 
-- First release. [#1](https://github.com/kauricre/aegis/pull/1)
+- First release. [#1](https://github.com/0x686921/aegis/pull/1)
 `,
 		},
 	} {
@@ -120,7 +120,7 @@ Intro.
 }
 
 func TestReleaseRefuses(t *testing.T) {
-	const unreleased = "## [Unreleased]\n\n### Added\n\n- New directive. [#3](https://github.com/kauricre/aegis/pull/3)\n"
+	const unreleased = "## [Unreleased]\n\n### Added\n\n- New directive. [#3](https://github.com/0x686921/aegis/pull/3)\n"
 
 	for _, tc := range []struct {
 		name      string
@@ -148,31 +148,31 @@ func TestReleaseRefuses(t *testing.T) {
 		},
 		{
 			name:      "version of the last release",
-			changelog: unreleased + "\n## [1.0.0] - 2026-10-24\n\n### Added\n\n- First release. [#1](https://github.com/kauricre/aegis/pull/1)\n",
+			changelog: unreleased + "\n## [1.0.0] - 2026-10-24\n\n### Added\n\n- First release. [#1](https://github.com/0x686921/aegis/pull/1)\n",
 			version:   "1.0.0",
 			wantErr:   "not greater than the last release",
 		},
 		{
 			name:      "version below the last release",
-			changelog: unreleased + "\n## [1.10.0] - 2026-10-24\n\n### Added\n\n- First release. [#1](https://github.com/kauricre/aegis/pull/1)\n",
+			changelog: unreleased + "\n## [1.10.0] - 2026-10-24\n\n### Added\n\n- First release. [#1](https://github.com/0x686921/aegis/pull/1)\n",
 			version:   "1.9.0",
 			wantErr:   "not greater than the last release",
 		},
 		{
 			name:      "last release heading without a version",
-			changelog: unreleased + "\n## 1.0.0\n\n### Added\n\n- First release. [#1](https://github.com/kauricre/aegis/pull/1)\n",
+			changelog: unreleased + "\n## 1.0.0\n\n### Added\n\n- First release. [#1](https://github.com/0x686921/aegis/pull/1)\n",
 			version:   "1.1.0",
 			wantErr:   "names no MAJOR.MINOR.PATCH release",
 		},
 		{
 			name:      "unknown category",
-			changelog: "## [Unreleased]\n\n### Removed\n\n- Old directive. [#5](https://github.com/kauricre/aegis/pull/5)\n",
+			changelog: "## [Unreleased]\n\n### Removed\n\n- Old directive. [#5](https://github.com/0x686921/aegis/pull/5)\n",
 			version:   "1.0.0",
 			wantErr:   `unknown category "Removed"`,
 		},
 		{
 			name:      "entry outside a category",
-			changelog: "## [Unreleased]\n\n- New directive. [#3](https://github.com/kauricre/aegis/pull/3)\n\n### Added\n",
+			changelog: "## [Unreleased]\n\n- New directive. [#3](https://github.com/0x686921/aegis/pull/3)\n\n### Added\n",
 			version:   "1.0.0",
 			wantErr:   "entry outside a category",
 		},
