@@ -96,7 +96,12 @@ func newServer(t *testing.T, module, conf string) *server {
 }
 
 func (s *server) command(args ...string) *exec.Cmd {
-	return exec.Command("nginx", append([]string{"-p", s.dir, "-c", "nginx.conf", "-e", "error.log"}, args...)...)
+	cmd := exec.Command("nginx", append([]string{"-p", s.dir, "-c", "nginx.conf", "-e", "error.log"}, args...)...)
+	// For a live upgrade nginx runs its first argument again without a search.
+	cmd.Args[0] = cmd.Path
+	// The program inherits the folder, which shows whose program it is.
+	cmd.Dir = s.dir
+	return cmd
 }
 
 // configTest runs nginx -t. The module variants and conf are those of start. The
@@ -132,28 +137,35 @@ func configFaults(output string, code int) []string {
 func start(t *testing.T, module, conf string) *server {
 	t.Helper()
 	s := newServer(t, module, conf)
+	s.run(s.command())
+	return s
+}
+
+// run is start for a server that newServer has made. cmd is what command
+// returned, with the changes that a test needs.
+func (s *server) run(cmd *exec.Cmd) {
+	s.t.Helper()
 	output, err := os.Create(filepath.Join(s.dir, "output"))
 	if err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
 	defer output.Close()
-	s.cmd = s.command()
+	s.cmd = cmd
 	// The image links the default access log to the standard output.
 	s.cmd.Stdout, s.cmd.Stderr = output, output
 	if err := s.cmd.Start(); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
 	s.exited = make(chan struct{})
 	go func() {
 		_ = s.cmd.Wait()
 		close(s.exited)
 	}()
-	t.Cleanup(s.finish)
+	s.t.Cleanup(s.finish)
 	s.wait("a start", func() bool {
 		pid, _ := os.ReadFile(filepath.Join(s.dir, "nginx.pid"))
 		return len(pid) > 0 && len(s.running()) == s.workers
 	})
-	return s
 }
 
 // finish stops nginx and reads what it logged.
@@ -167,7 +179,7 @@ func (s *server) finish() {
 		s.t.Errorf("nginx logged %s", line)
 	}
 	if s.t.Failed() {
-		s.t.Logf("all that nginx logged:\n%s", log)
+		s.t.Logf("the last 64 KiB that nginx logged:\n%s", log[max(0, len(log)-64<<10):])
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -650,6 +651,17 @@ func TestProgramFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("")
+
+	// The master may execute it, but the user of the program may not.
+	if err := os.Chmod(program, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := start(t, "missing", programConf)
+	want := `aegis-verifier: cannot start "` + program + `", execve() failed (13: Permission denied)`
+	s.wait("the failed start in the log", func() bool { return slices.Contains(s.programLines(), want) })
+	s.page()
+	s.reload()
+	s.page()
 }
 
 const specConf = `

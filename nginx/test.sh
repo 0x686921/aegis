@@ -66,8 +66,11 @@ programs() {
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=test \
 	-keyout /build/key.pem -out /build/cert.pem 2> /dev/null
+# A second group for the user of the workers, which the program has to get too.
+echo 'aegis-test:x:4242:nginx' >> /etc/group
 script /build/hooked AEGIS_VERIFIER_TEST_RUN_AS /build/aegis-verifier.test
-script /build/fake AEGIS_NGINX_TEST_RUN_AS /build/test.test
+# The shell reads which signals nginx left ignored, before Go changes them.
+script /build/fake 'AEGIS_NGINX_TEST_SIGNALS=$(grep SigIgn /proc/$$/status) AEGIS_NGINX_TEST_RUN_AS' /build/test.test
 
 module & jobs=$!
 programs & jobs="$jobs $!"
