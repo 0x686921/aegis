@@ -320,7 +320,7 @@ func TestEndsWithNginxWithoutAChecker(t *testing.T) {
 				t.Fatal(err)
 			}
 			// What waits on the socket does not hide its end.
-			p.connect(t, `[{}]`)
+			p.sayHello(t, `[{}]`)
 			_ = p.control.Close()
 			select {
 			case <-p.ended:

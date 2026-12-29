@@ -336,13 +336,33 @@ type testWorker struct {
 	*net.UnixConn
 }
 
-// connect connects a new worker with the settings of its sites.
+// connect connects a new worker with the settings of its sites, which must be
+// accepted.
 func (c *testChecker) connect(t *testing.T, sites string) testWorker {
+	t.Helper()
+	w := c.sayHello(t, sites)
+	w.wantReply(t, 1)
+	return w
+}
+
+// sayHello is connect without waiting for the reply.
+func (c *testChecker) sayHello(t *testing.T, sites string) testWorker {
 	t.Helper()
 	conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
 	c.hello(t, fmt.Sprintf(`{"version":%q,"sites":%s}`, version, sites), far)
 	_ = far.Close()
 	return testWorker{conn}
+}
+
+// wantReply checks that the next packet is the one byte want. The reply to a
+// hello is 1 for ready and 2 for refused.
+func (w testWorker) wantReply(t *testing.T, want byte) {
+	t.Helper()
+	b := make([]byte, 4096)
+	n, err := w.Read(b)
+	if err != nil || !bytes.Equal(b[:n], []byte{want}) {
+		t.Fatalf("reply = %q, %v, want %q", b[:n], err, []byte{want})
+	}
 }
 
 func (w testWorker) send(t *testing.T, b []byte) {
@@ -461,6 +481,7 @@ func TestNonblockingDescriptor(t *testing.T) {
 	c.hello(t, fmt.Sprintf(`{"version":%q,"sites":[{}]}`, version), far)
 	_ = far.Close()
 	w := testWorker{conn}
+	w.wantReply(t, 1)
 	w.sendRequest(t, 1, 0, signed(t, agent))
 	w.want(t, 1, "verified", "")
 	_ = w.Close()
@@ -482,7 +503,9 @@ func TestOtherVersionIsRefused(t *testing.T) {
 	conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
 	c.hello(t, `{"version":"1.2.3\nInjected line","sites":[{}]}`, far)
 	_ = far.Close()
-	testWorker{conn}.wantEnd(t)
+	refused := testWorker{conn}
+	refused.wantReply(t, 2)
+	refused.wantEnd(t)
 	c.log.want(t, `refused a worker: "the module has version .*1\.2\.3.*Injected line.* and this program .*dev.*"`)
 
 	w := c.connect(t, `[{}]`)
@@ -540,6 +563,9 @@ func TestRefusedHello(t *testing.T) {
 			c.log.want(t, `refused a worker: "`+tc.wantLog+`"`)
 			for i, conn := range near {
 				_ = far[i].Close()
+				if len(near) == 1 && tc.sotypes[i] == packet {
+					testWorker{conn}.wantReply(t, 2)
+				}
 				// Reading ends once no descriptor of the other end is open.
 				testWorker{conn}.wantEnd(t)
 				_ = conn.Close()
@@ -569,6 +595,103 @@ func TestRefusedHello(t *testing.T) {
 	})
 }
 
+func TestLostDescriptorGetsNoReply(t *testing.T) {
+	conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
+	refuse(errCutOff, syscall.MSG_CTRUNC, []*os.File{far})
+	_ = far.Close()
+	testWorker{conn}.wantEnd(t)
+}
+
+func TestRefusedIsFinal(t *testing.T) {
+	c := newChecker(log.New(new(testLog), "", 0))
+	conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
+	files := []*os.File{far}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	// Until the limit is back the process gets no new descriptor.
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: 1, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	err := c.accept(fmt.Appendf(nil, `{"version":%q,"sites":[{}]}`, version), 0, files)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err == nil {
+		t.Fatal("accepted a worker without a free descriptor")
+	}
+	t.Log(err)
+	// The same hello could be accepted now.
+	refuse(err, 0, files)
+	_ = far.Close()
+	testWorker{conn}.wantEnd(t)
+}
+
+func TestReadyComesBeforeTheAnswers(t *testing.T) {
+	const sent = 20
+	c := startChecker(t, nil)
+	// The requests are there before the hello, so an answer could come at once.
+	for range 50 {
+		conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
+		w := testWorker{conn}
+		for id := range uint64(sent) {
+			w.sendRequest(t, id, 0, unsigned(t))
+		}
+		c.hello(t, fmt.Sprintf(`{"version":%q,"sites":[{}]}`, version), far)
+		_ = far.Close()
+		w.wantReply(t, 1)
+		for range sent {
+			if id, fields, ok := w.next(t); !ok || len(fields) != 7 {
+				t.Fatalf("answer for %d = %q, %t, want one with 7 fields", id, fields, ok)
+			}
+		}
+		_ = w.Close()
+	}
+	c.log.wantEmpty(t)
+}
+
+func TestUnreadReplyHoldsUpNoHello(t *testing.T) {
+	c := startChecker(t, nil)
+	for range 20 {
+		c.sayHello(t, `[{}]`)
+		c.sayHello(t, `[]`)
+	}
+	// The socket of this worker is full before its hello.
+	conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
+	packets := 0
+	for syscall.Sendto(int(far.Fd()), []byte{0}, syscall.MSG_DONTWAIT, nil) == nil {
+		packets++
+	}
+	c.hello(t, fmt.Sprintf(`{"version":%q,"sites":[]}`, version), far)
+	_ = far.Close()
+
+	w := c.connect(t, `[{}]`)
+	w.sendRequest(t, 1, 0, unsigned(t))
+	w.want(t, 1, "unverified", "no_signature")
+
+	full := testWorker{conn}
+	for range packets {
+		full.wantReply(t, 0)
+	}
+	full.wantReply(t, 2)
+	full.wantEnd(t)
+}
+
+func TestReplyThatCannotBeSent(t *testing.T) {
+	c := startChecker(t, nil)
+	conn, far := socketPair(t, syscall.SOCK_SEQPACKET)
+	// The worker still holds its end, so only the failed reply can end this.
+	if err := conn.CloseRead(); err != nil {
+		t.Fatal(err)
+	}
+	c.hello(t, fmt.Sprintf(`{"version":%q,"sites":[{}]}`, version), far)
+	_ = far.Close()
+	c.connect(t, `[{}]`)
+	c.waitForUsers(t, 1)
+	c.log.wantEmpty(t)
+}
+
 func TestMessagesAtTheLimit(t *testing.T) {
 	agent := newAgent(t, open)
 	c := startChecker(t, nil)
@@ -587,6 +710,7 @@ func TestMessagesAtTheLimit(t *testing.T) {
 		t.Fatalf("message has %d bytes, want %d", len(b), maxMessage)
 	}
 	w := testWorker{conn}
+	w.wantReply(t, 1)
 	w.send(t, b)
 	w.want(t, 1, "verified", "")
 	c.log.wantEmpty(t)
