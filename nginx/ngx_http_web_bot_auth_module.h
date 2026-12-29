@@ -85,9 +85,19 @@ void *ngx_http_wba_create_loc_conf(ngx_conf_t *cf);
 char *ngx_http_wba_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child);
 ngx_int_t ngx_http_wba_init_sites(ngx_conf_t *cf);
 
+ngx_int_t ngx_http_wba_program_init(ngx_cycle_t *cycle);
+void ngx_http_wba_program_read_log(ngx_cycle_t *cycle);
+
 
 extern ngx_module_t   ngx_http_web_bot_auth_module;
 extern ngx_command_t  ngx_http_wba_commands[];
+
+/*
+ * nginx's end of the control socket. It is NGX_INVALID_FILE while no cycle uses
+ * the module and when nginx could not make a process for the program. When that
+ * process could not run the program or has ended, the other end is closed.
+ */
+extern ngx_socket_t   ngx_http_wba_control;
 
 
 #endif /* _NGX_HTTP_WEB_BOT_AUTH_MODULE_H_INCLUDED_ */
