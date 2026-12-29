@@ -30,6 +30,28 @@ downloaded, or that lacks the signing key, says nothing against the agent, and
 blocking on it would let one outage of that key directory block the agent on
 every site that runs Aegis.
 
+Keep static files, such as scripts, styles and images, in `observe`. A browser
+that signs can send one signature with a page and with every file on it. When
+that signature has a nonce, only the first of those requests gets `verified`,
+and the others get `replay`, which `enforce` and `require` block:
+
+```caddyfile
+example.com {
+	@static path /assets/* /favicon.ico
+	handle @static {
+		web_bot_auth
+		reverse_proxy app:8080
+	}
+
+	handle {
+		web_bot_auth {
+			mode enforce
+		}
+		reverse_proxy app:8080
+	}
+}
+```
+
 `require` is for endpoints meant only for agents, such as an API or a feed.
 Scope it to them, never the whole site:
 
