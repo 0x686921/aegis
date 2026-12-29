@@ -1,24 +1,18 @@
 #include "ngx_http_web_bot_auth_module.h"
 
 
-static ngx_command_t  ngx_http_wba_commands[] = {
-
-      ngx_null_command
-};
-
-
 static ngx_http_module_t  ngx_http_wba_module_ctx = {
     NULL,                                  /* preconfiguration */
-    NULL,                                  /* postconfiguration */
+    ngx_http_wba_init_sites,               /* postconfiguration */
 
-    NULL,                                  /* create main configuration */
+    ngx_http_wba_create_main_conf,         /* create main configuration */
     NULL,                                  /* init main configuration */
 
-    NULL,                                  /* create server configuration */
-    NULL,                                  /* merge server configuration */
+    ngx_http_wba_create_srv_conf,          /* create server configuration */
+    ngx_http_wba_merge_srv_conf,           /* merge server configuration */
 
-    NULL,                                  /* create location configuration */
-    NULL                                   /* merge location configuration */
+    ngx_http_wba_create_loc_conf,          /* create location configuration */
+    ngx_http_wba_merge_loc_conf            /* merge location configuration */
 };
 
 
