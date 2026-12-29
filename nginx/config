@@ -1,0 +1,16 @@
+if [ -z "$AEGIS_VERIFIER_PATH" ] || [ -z "$AEGIS_VERSION" ]; then
+    echo "$0: error: the module needs AEGIS_VERIFIER_PATH and AEGIS_VERSION"
+    exit 1
+fi
+
+ngx_addon_name=ngx_http_web_bot_auth_module
+
+ngx_module_type=HTTP
+ngx_module_name=ngx_http_web_bot_auth_module
+ngx_module_srcs="$ngx_addon_dir/ngx_http_web_bot_auth_module.c"
+ngx_module_deps="$ngx_addon_dir/ngx_http_web_bot_auth_module.h"
+
+. auto/module
+
+have=NGX_HTTP_WBA_PROGRAM value="\"$AEGIS_VERIFIER_PATH\"" . auto/define
+have=NGX_HTTP_WBA_VERSION value="\"$AEGIS_VERSION\"" . auto/define
