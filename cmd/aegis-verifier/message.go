@@ -37,13 +37,23 @@ import (
 // that is left out keeps its default. An unknown setting is refused, and so is
 // a number that is 0 or negative.
 //
-// A hello gets no reply. A refused hello or a broken message ends the worker's
-// connection, as a crash does. The worker reads that as the end of the socket
-// or as ECONNRESET, and stops reading there. Its requests that have no answer by
-// then get none, and it sends a new hello with a new pair.
+// The first packet that the worker gets on its connection is the reply to its
+// hello. It is one byte, 1 for ready and 2 for refused. Every later packet is an
+// answer, which has at least 8 bytes. After refused the connection ends, and the
+// worker sends no other hello, because this program would refuse it too. A hello
+// without a descriptor, with more than one or with one that is no SOCK_SEQPACKET
+// socket gets no reply. The worker sends nothing on its connection before it has
+// read ready. A refusal could otherwise reach it as ECONNRESET.
 //
-// On its connection the worker sends check and cancel, and gets answer. Each
-// number in parentheses is a length in bytes.
+// A broken message ends the worker's connection without another packet, as a
+// crash does. The connection can also end before the reply, after a crash or
+// when this program could not take the connection. The worker reads the end as
+// the end of the socket or as ECONNRESET, and stops reading there. Its requests
+// that have no answer by then get none, and unless it was refused, it sends a
+// new hello with a new pair.
+//
+// After ready the worker sends check and cancel, and gets answer. Each number in
+// parentheses is a length in bytes.
 //
 //	check   kind 1 (1), id (8), https 0 or 1 (1), site (4),
 //	        number of header lines with Host (4), request head
@@ -67,6 +77,12 @@ import (
 // unknown or answered id is ignored. The worker's socket can be full. The worker
 // then sends later, and it drops an unsent check whose request was cancelled.
 const maxMessage = 200 << 10
+
+// The replies to a hello.
+const (
+	replyReady   = 1
+	replyRefused = 2
+)
 
 // The kinds of message from a worker, and the length of each without a request
 // head.
