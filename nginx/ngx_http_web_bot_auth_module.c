@@ -151,6 +151,23 @@ ngx_http_wba_init(ngx_conf_t *cf)
     *h = ngx_http_wba_post_read_handler;
 
     /*
+     * The first in the array is the last to run. So the site blocks after
+     * real_ip, and the access log has the address of the client and not that
+     * of a front server. It still blocks before every handler of the next
+     * phase, whatever the order is in which nginx loads modules.
+     */
+
+    handlers = &cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers;
+
+    if (ngx_array_push(handlers) == NULL) {
+        return NGX_ERROR;
+    }
+
+    h = handlers->elts;
+    ngx_memmove(h + 1, h, (handlers->nelts - 1) * sizeof(ngx_http_handler_pt));
+    *h = ngx_http_wba_server_handler;
+
+    /*
      * nginx runs the handlers of a phase from the last to the first, so this
      * one runs before a return or a rewrite of the server block. An internal
      * redirect starts at this phase, and one to a named location at the next.
@@ -228,11 +245,9 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
     ctx = ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module);
 
     if (ctx) {
-        rc = ngx_http_wba_block(r, ctx, wlcf->mode);
         answer = ngx_http_wba_ctx_answer(ctx);
 
-        if (rc == NGX_DECLINED
-            && answer->outcome == NGX_HTTP_WBA_VERIFIED
+        if (answer->outcome == NGX_HTTP_WBA_VERIFIED
             && wscf->identity_header.len
             && ngx_http_wba_set_identity(r, &wscf->identity_header,
                                          &answer->agent)
@@ -241,7 +256,7 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
-        return rc;
+        return NGX_DECLINED;
     }
 
     /*
@@ -291,7 +306,7 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 
     ctx->done = 1;
 
-    return ngx_http_wba_block(r, ctx, wlcf->mode);
+    return NGX_DECLINED;
 }
 
 
