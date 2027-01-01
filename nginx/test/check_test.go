@@ -375,7 +375,7 @@ func (s *server) stream(proto string, fields ...string) {
 		s.t.Cleanup(func() { _ = conn.Close() })
 		const endOfStreamAndHeaders = 5
 		packet := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00" +
-			string([]byte{0, 0, byte(len(block)), 1, endOfStreamAndHeaders, 0, 0, 0, 1}) + string(block)
+			string([]byte{0, byte(len(block) >> 8), byte(len(block)), 1, endOfStreamAndHeaders, 0, 0, 0, 1}) + string(block)
 		if _, err := io.WriteString(conn, packet); err != nil {
 			s.t.Fatal(err)
 		}
