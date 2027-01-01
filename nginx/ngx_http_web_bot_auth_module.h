@@ -129,6 +129,17 @@ struct ngx_http_wba_check_s {
 };
 
 
+/* what the module keeps about a client's request until its end */
+
+typedef struct {
+    ngx_http_wba_check_t     check;            /* with the answer */
+    ngx_uint_t               blocked;          /* by this mode, 0 for none */
+
+    unsigned                 done:1;           /* the answer is final */
+    unsigned                 challenge:1;      /* Accept-Signature is set */
+} ngx_http_wba_ctx_t;
+
+
 void *ngx_http_wba_create_main_conf(ngx_conf_t *cf);
 void *ngx_http_wba_create_srv_conf(ngx_conf_t *cf);
 char *ngx_http_wba_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child);
@@ -156,12 +167,28 @@ ngx_int_t ngx_http_wba_link_ask(ngx_http_wba_check_t *check,
 /* It is safe to call always, and done is not called after it. */
 void ngx_http_wba_link_cancel(ngx_http_wba_check_t *check);
 
+/* It is safe for a request that nginx has not read to its end. */
+ngx_uint_t ngx_http_wba_signed(ngx_http_request_t *r);
+
+ngx_uint_t ngx_http_wba_two_hosts(ngx_http_request_t *r);
+ngx_uint_t ngx_http_wba_own_host(ngx_http_request_t *r, ngx_array_t *names);
+ngx_uint_t ngx_http_wba_https(ngx_http_request_t *r,
+    ngx_array_t *trusted_proxy);
+
 /* NGX_DECLINED when the message with this head would be over the limit */
 ngx_int_t ngx_http_wba_head(ngx_http_request_t *r, ngx_str_t *head,
     uint32_t *lines);
 
 /* the answer for a request that the program did not check */
 void ngx_http_wba_unverified(ngx_http_wba_answer_t *answer, char *reason);
+
+/*
+ * It works after an internal redirect and for a subrequest too. It returns NULL
+ * on a site that is off, and when nginx rejected the request before the check.
+ * Without done there is no answer, as when the client left while the request
+ * waited.
+ */
+ngx_http_wba_ctx_t *ngx_http_wba_find_ctx(ngx_http_request_t *r);
 
 
 extern ngx_module_t   ngx_http_web_bot_auth_module;

@@ -5,10 +5,14 @@ static ngx_int_t ngx_http_wba_add_variables(ngx_conf_t *cf);
 static ngx_int_t ngx_http_wba_init(ngx_conf_t *cf);
 static ngx_int_t ngx_http_wba_init_process(ngx_cycle_t *cycle);
 static ngx_int_t ngx_http_wba_post_read_handler(ngx_http_request_t *r);
-static ngx_uint_t ngx_http_wba_signed(ngx_http_request_t *r);
+static ngx_int_t ngx_http_wba_ask(ngx_http_request_t *r,
+    ngx_http_wba_srv_conf_t *wscf, ngx_http_wba_check_t *check);
 static void ngx_http_wba_done(ngx_http_wba_check_t *check);
 static void ngx_http_wba_cleanup(void *data);
+static ngx_http_wba_answer_t *ngx_http_wba_answer(ngx_http_request_t *r);
 static ngx_int_t ngx_http_wba_outcome_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_wba_signed_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_wba_text_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
@@ -45,18 +49,40 @@ ngx_module_t  ngx_http_web_bot_auth_module = {
 };
 
 
+/* Another module can read them before the check, and they change then. */
+
 static ngx_http_variable_t  ngx_http_wba_variables[] = {
 
-    { ngx_string("web_bot_auth_outcome"), NULL,
-      ngx_http_wba_outcome_variable, 0, 0, 0 },
+    { ngx_string("web_bot_auth_outcome"), NULL, ngx_http_wba_outcome_variable,
+      0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("web_bot_auth_signed"), NULL, ngx_http_wba_signed_variable,
+      0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("web_bot_auth_reason"), NULL, ngx_http_wba_text_variable,
-      offsetof(ngx_http_wba_answer_t, reason), 0, 0 },
+      offsetof(ngx_http_wba_answer_t, reason), NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("web_bot_auth_agent"), NULL, ngx_http_wba_text_variable,
-      offsetof(ngx_http_wba_answer_t, agent), 0, 0 },
+      offsetof(ngx_http_wba_answer_t, agent), NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("web_bot_auth_keyid"), NULL, ngx_http_wba_text_variable,
+      offsetof(ngx_http_wba_answer_t, keyid), NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("web_bot_auth_label"), NULL, ngx_http_wba_text_variable,
+      offsetof(ngx_http_wba_answer_t, label), NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
       ngx_http_null_variable
+};
+
+
+static ngx_http_wba_answer_t  ngx_http_wba_not_checked = {
+    NGX_HTTP_WBA_UNVERIFIED,               /* outcome */
+    ngx_string("not_checked"),             /* reason */
+    ngx_null_string,                       /* agent */
+    ngx_null_string,                       /* keyid */
+    ngx_null_string,                       /* label */
+    0,                                     /* enforce */
+    NGX_HTTP_FORBIDDEN                     /* require */
 };
 
 
@@ -118,13 +144,10 @@ ngx_http_wba_init_process(ngx_cycle_t *cycle)
 static ngx_int_t
 ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 {
-    uint32_t                  lines;
     ngx_int_t                 rc;
-    ngx_str_t                 head;
-    ngx_uint_t                https;
-    ngx_event_t              *rev;
     ngx_pool_cleanup_t       *cln;
-    ngx_http_wba_check_t     *check;
+    ngx_http_wba_ctx_t       *ctx;
+    ngx_http_wba_answer_t    *answer;
     ngx_http_wba_loc_conf_t  *wlcf;
     ngx_http_wba_srv_conf_t  *wscf;
 
@@ -140,25 +163,62 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    if (!ngx_http_wba_signed(r)) {
-        return NGX_DECLINED;
-    }
-
-    cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_wba_check_t));
+    cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_wba_ctx_t));
     if (cln == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    check = cln->data;
-    ngx_memzero(check, sizeof(ngx_http_wba_check_t));
+    ctx = cln->data;
+    ngx_memzero(ctx, sizeof(ngx_http_wba_ctx_t));
 
-    check->pool = r->pool;
-    check->done = ngx_http_wba_done;
-    check->data = r;
+    ctx->check.pool = r->pool;
+    ctx->check.done = ngx_http_wba_done;
+    ctx->check.data = r;
 
     cln->handler = ngx_http_wba_cleanup;
 
-    ngx_http_set_ctx(r, check, ngx_http_web_bot_auth_module);
+    ngx_http_set_ctx(r, ctx, ngx_http_web_bot_auth_module);
+
+    wscf = ngx_http_get_module_srv_conf(r, ngx_http_web_bot_auth_module);
+    answer = &ctx->check.answer;
+
+    if (!ngx_http_wba_signed(r)) {
+        ngx_http_wba_unverified(answer, "no_signature");
+
+    } else if (ngx_http_wba_two_hosts(r)) {
+        answer->outcome = NGX_HTTP_WBA_INVALID;
+        ngx_str_set(&answer->reason, "malformed");
+        answer->enforce = NGX_HTTP_BAD_REQUEST;
+        answer->require = NGX_HTTP_BAD_REQUEST;
+
+    } else if (!ngx_http_wba_own_host(r, wscf->names)) {
+        ngx_http_wba_unverified(answer, "wrong_host");
+
+    } else {
+        rc = ngx_http_wba_ask(r, wscf, &ctx->check);
+
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
+    }
+
+    ctx->done = 1;
+
+    return NGX_DECLINED;
+}
+
+
+/* returns NGX_DECLINED when the answer is there */
+
+static ngx_int_t
+ngx_http_wba_ask(ngx_http_request_t *r, ngx_http_wba_srv_conf_t *wscf,
+    ngx_http_wba_check_t *check)
+{
+    uint32_t      lines;
+    ngx_int_t     rc;
+    ngx_str_t     head;
+    ngx_uint_t    https;
+    ngx_event_t  *rev;
 
     rc = ngx_http_wba_head(r, &head, &lines);
 
@@ -171,19 +231,15 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    https = 0;
+    https = ngx_http_wba_https(r, wscf->trusted_proxy);
 
-#if (NGX_HTTP_SSL)
-    if (r->connection->ssl) {
-        https = 1;
-    }
-#endif
+    rc = ngx_http_wba_link_ask(check, wscf, https, lines, &head);
 
-    wscf = ngx_http_get_module_srv_conf(r, ngx_http_web_bot_auth_module);
+    /* Each waiting request would otherwise keep up to 200 KiB. */
 
-    if (ngx_http_wba_link_ask(check, wscf, https, lines, &head)
-        == NGX_DECLINED)
-    {
+    (void) ngx_pfree(r->pool, head.data);
+
+    if (rc == NGX_DECLINED) {
         return NGX_DECLINED;
     }
 
@@ -206,58 +262,29 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 }
 
 
-static ngx_uint_t
-ngx_http_wba_signed(ngx_http_request_t *r)
-{
-    ngx_uint_t        i;
-    ngx_list_part_t  *part;
-    ngx_table_elt_t  *header;
-
-    part = &r->headers_in.headers.part;
-    header = part->elts;
-
-    for (i = 0; /* void */ ; i++) {
-
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-
-            part = part->next;
-            header = part->elts;
-            i = 0;
-        }
-
-        if (header[i].key.len == sizeof("signature") - 1
-            && ngx_strncmp(header[i].lowcase_key, "signature",
-                           sizeof("signature") - 1)
-               == 0)
-        {
-            return 1;
-        }
-    }
-
-    return 0;
-}
-
-
 static void
 ngx_http_wba_done(ngx_http_wba_check_t *check)
 {
     ngx_connection_t    *c;
     ngx_http_request_t  *r;
+    ngx_http_wba_ctx_t  *ctx;
 
     r = check->data;
     c = r->connection;
 
     /*
      * When the client leaves, post_action can send the request to another
-     * location. It then no longer waits, and nginx has cleared its context.
+     * location. It then no longer waits, and nginx has cleared its context. So
+     * this must not use ngx_http_wba_find_ctx().
      */
 
-    if (ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module) != check) {
+    ctx = ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module);
+
+    if (ctx == NULL) {
         return;
     }
+
+    ctx->done = 1;
 
     ngx_http_set_log_request(c->log, r);
 
@@ -278,7 +305,24 @@ ngx_http_wba_done(ngx_http_wba_check_t *check)
 static void
 ngx_http_wba_cleanup(void *data)
 {
-    ngx_http_wba_link_cancel(data);
+    ngx_http_wba_ctx_t  *ctx = data;
+
+    ngx_http_wba_link_cancel(&ctx->check);
+}
+
+
+ngx_http_wba_ctx_t *
+ngx_http_wba_find_ctx(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t  *cln;
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_wba_cleanup) {
+            return cln->data;
+        }
+    }
+
+    return NULL;
 }
 
 
@@ -294,21 +338,41 @@ ngx_http_wba_unverified(ngx_http_wba_answer_t *answer, char *reason)
 }
 
 
+/* returns NULL on a site that is off */
+
+static ngx_http_wba_answer_t *
+ngx_http_wba_answer(ngx_http_request_t *r)
+{
+    ngx_http_wba_ctx_t       *ctx;
+    ngx_http_wba_loc_conf_t  *wlcf;
+
+    wlcf = ngx_http_get_module_loc_conf(r, ngx_http_web_bot_auth_module);
+
+    if (wlcf->site_mode == NGX_HTTP_WBA_OFF) {
+        return NULL;
+    }
+
+    ctx = ngx_http_wba_find_ctx(r);
+
+    return (ctx && ctx->done) ? &ctx->check.answer : &ngx_http_wba_not_checked;
+}
+
+
 static ngx_int_t
 ngx_http_wba_outcome_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    ngx_str_t             *outcome;
-    ngx_http_wba_check_t  *check;
+    ngx_str_t              *outcome;
+    ngx_http_wba_answer_t  *answer;
 
-    check = ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module);
+    answer = ngx_http_wba_answer(r);
 
-    if (check == NULL) {
+    if (answer == NULL) {
         v->not_found = 1;
         return NGX_OK;
     }
 
-    outcome = &ngx_http_wba_outcomes[check->answer.outcome];
+    outcome = &ngx_http_wba_outcomes[answer->outcome];
 
     v->len = outcome->len;
     v->valid = 1;
@@ -321,20 +385,53 @@ ngx_http_wba_outcome_variable(ngx_http_request_t *r,
 
 
 static ngx_int_t
-ngx_http_wba_text_variable(ngx_http_request_t *r,
+ngx_http_wba_signed_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    ngx_str_t             *text;
-    ngx_http_wba_check_t  *check;
+    ngx_uint_t              is_signed;
+    ngx_http_wba_answer_t  *answer;
 
-    check = ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module);
+    static ngx_str_t                  no_signature = ngx_string("no_signature");
+    static ngx_http_variable_value_t  yes = ngx_http_variable("true");
+    static ngx_http_variable_value_t  no = ngx_http_variable("false");
 
-    if (check == NULL) {
+    answer = ngx_http_wba_answer(r);
+
+    if (answer == NULL) {
         v->not_found = 1;
         return NGX_OK;
     }
 
-    text = (ngx_str_t *) ((char *) &check->answer + data);
+    /*
+     * The program can find that a header has no signature for Aegis, so its
+     * answer counts more than the header.
+     */
+
+    is_signed = (answer == &ngx_http_wba_not_checked)
+                ? ngx_http_wba_signed(r)
+                : !ngx_http_wba_equal(&answer->reason, &no_signature);
+
+    *v = is_signed ? yes : no;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_wba_text_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_str_t              *text;
+    ngx_http_wba_answer_t  *answer;
+
+    answer = ngx_http_wba_answer(r);
+
+    if (answer == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    text = (ngx_str_t *) ((char *) answer + data);
 
     v->len = text->len;
     v->valid = 1;

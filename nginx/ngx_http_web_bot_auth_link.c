@@ -10,7 +10,6 @@
 #define NGX_HTTP_WBA_READY        1
 #define NGX_HTTP_WBA_REFUSED      2
 
-/* the fields of an answer */
 enum {
     NGX_HTTP_WBA_F_OUTCOME = 0,
     NGX_HTTP_WBA_F_REASON,
@@ -25,8 +24,6 @@ enum {
 /* the shortest time between two hellos, and the longest wait for ready */
 #define NGX_HTTP_WBA_PAUSE        1000
 
-
-/* a message that is not sent yet */
 
 struct ngx_http_wba_message_s {
     ngx_queue_t              queue;
@@ -616,8 +613,6 @@ ngx_http_wba_link_cancel(ngx_http_wba_check_t *check)
     ngx_http_wba_link_push(m);
 }
 
-
-/* It runs when a check has waited too long or was posted. */
 
 static void
 ngx_http_wba_link_check_handler(ngx_event_t *ev)
