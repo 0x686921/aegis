@@ -54,6 +54,7 @@ typedef struct {
     ngx_str_t                hello;            /* the whole hello as JSON,
                                                   empty when no site uses
                                                   the module */
+    ngx_http_handler_pt      rewrite;          /* nginx's own, at REWRITE */
 } ngx_http_wba_main_conf_t;
 
 
@@ -133,10 +134,7 @@ struct ngx_http_wba_check_s {
 
 typedef struct {
     ngx_http_wba_check_t     check;            /* with the answer */
-    ngx_uint_t               blocked;          /* by this mode, 0 for none */
-
     unsigned                 done:1;           /* the answer is final */
-    unsigned                 challenge:1;      /* Accept-Signature is set */
 } ngx_http_wba_ctx_t;
 
 

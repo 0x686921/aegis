@@ -1,14 +1,34 @@
 #include "ngx_http_web_bot_auth_module.h"
 
 
+/* the value of WriteChallenge in internal/wba/errors.go */
+#define NGX_HTTP_WBA_CHALLENGE                                                \
+    "sig1=(\"@authority\" \"signature-agent\";key=\"sig1\")"                  \
+    ";created;expires;tag=\"web-bot-auth\""
+
+
+/* one block, in the cleanup list of the pool */
+
+typedef struct {
+    ngx_http_request_t      *request;
+    ngx_uint_t               mode;
+} ngx_http_wba_block_t;
+
+
 static ngx_int_t ngx_http_wba_add_variables(ngx_conf_t *cf);
 static ngx_int_t ngx_http_wba_init(ngx_conf_t *cf);
 static ngx_int_t ngx_http_wba_init_process(ngx_cycle_t *cycle);
 static ngx_int_t ngx_http_wba_post_read_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_wba_server_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_wba_location_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_wba_block(ngx_http_request_t *r,
+    ngx_http_wba_ctx_t *ctx, ngx_uint_t mode);
+static void ngx_http_wba_block_cleanup(void *data);
 static ngx_int_t ngx_http_wba_ask(ngx_http_request_t *r,
     ngx_http_wba_srv_conf_t *wscf, ngx_http_wba_check_t *check);
 static void ngx_http_wba_done(ngx_http_wba_check_t *check);
 static void ngx_http_wba_cleanup(void *data);
+static ngx_http_wba_answer_t *ngx_http_wba_ctx_answer(ngx_http_wba_ctx_t *ctx);
 static ngx_http_wba_answer_t *ngx_http_wba_answer(ngx_http_request_t *r);
 static ngx_int_t ngx_http_wba_outcome_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
@@ -116,7 +136,9 @@ ngx_http_wba_add_variables(ngx_conf_t *cf)
 static ngx_int_t
 ngx_http_wba_init(ngx_conf_t *cf)
 {
+    ngx_array_t                *handlers;
     ngx_http_handler_pt        *h;
+    ngx_http_wba_main_conf_t   *wmcf;
     ngx_http_core_main_conf_t  *cmcf;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
@@ -127,6 +149,45 @@ ngx_http_wba_init(ngx_conf_t *cf)
     }
 
     *h = ngx_http_wba_post_read_handler;
+
+    /*
+     * nginx runs the handlers of a phase from the last to the first, so this
+     * one runs before a return or a rewrite of the server block. An internal
+     * redirect starts at this phase, and one to a named location at the next.
+     */
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_SERVER_REWRITE_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_wba_server_handler;
+
+    /*
+     * ngx_http_rewrite_handler() would run the directives of a server block a
+     * second time if the phase began with another handler. So this module takes
+     * its place and calls it. It is the first in the array, because nginx has
+     * no other handler here and sets up dynamic modules after the rewrite
+     * module. Some of those move their handler to the end of the phase, and
+     * this one must not move along.
+     */
+
+    wmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_web_bot_auth_module);
+    handlers = &cmcf->phases[NGX_HTTP_REWRITE_PHASE].handlers;
+
+    if (handlers->nelts) {
+        h = handlers->elts;
+        wmcf->rewrite = *h;
+        *h = ngx_http_wba_location_handler;
+
+    } else {
+        h = ngx_array_push(handlers);
+        if (h == NULL) {
+            return NGX_ERROR;
+        }
+
+        *h = ngx_http_wba_server_handler;
+    }
 
     return ngx_http_wba_init_sites(cf);
 }
@@ -159,8 +220,10 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 
     /* ngx_http_wba_done() runs the phase again when the answer is there. */
 
-    if (ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module)) {
-        return NGX_DECLINED;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module);
+
+    if (ctx) {
+        return ngx_http_wba_block(r, ctx, wlcf->mode);
     }
 
     cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_wba_ctx_t));
@@ -204,7 +267,136 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 
     ctx->done = 1;
 
-    return NGX_DECLINED;
+    return ngx_http_wba_block(r, ctx, wlcf->mode);
+}
+
+
+static ngx_int_t
+ngx_http_wba_server_handler(ngx_http_request_t *r)
+{
+    ngx_http_wba_loc_conf_t  *wlcf;
+
+    wlcf = ngx_http_get_module_loc_conf(r, ngx_http_web_bot_auth_module);
+
+    if (wlcf->site_mode == NGX_HTTP_WBA_OFF) {
+        return NGX_DECLINED;
+    }
+
+    return ngx_http_wba_block(r, ngx_http_wba_find_ctx(r), wlcf->mode);
+}
+
+
+static ngx_int_t
+ngx_http_wba_location_handler(ngx_http_request_t *r)
+{
+    ngx_int_t                  rc;
+    ngx_http_wba_main_conf_t  *wmcf;
+
+    rc = ngx_http_wba_server_handler(r);
+
+    if (rc != NGX_DECLINED) {
+        return rc;
+    }
+
+    wmcf = ngx_http_get_module_main_conf(r, ngx_http_web_bot_auth_module);
+
+    return wmcf->rewrite(r);
+}
+
+
+/*
+ * Returns NGX_DECLINED when the request may go on, and else the status of its
+ * block. ctx can be NULL.
+ */
+
+static ngx_int_t
+ngx_http_wba_block(ngx_http_request_t *r, ngx_http_wba_ctx_t *ctx,
+    ngx_uint_t mode)
+{
+    ngx_uint_t              status;
+    ngx_table_elt_t        *h;
+    ngx_pool_cleanup_t     *cln;
+    ngx_http_wba_block_t   *block;
+    ngx_http_wba_answer_t  *answer;
+
+    answer = ngx_http_wba_ctx_answer(ctx);
+
+    switch (mode) {
+
+    case NGX_HTTP_WBA_ENFORCE:
+        status = answer->enforce;
+        break;
+
+    case NGX_HTTP_WBA_REQUIRE:
+        status = answer->require;
+        break;
+
+    default:
+        status = 0;
+    }
+
+    if (status == 0) {
+        return NGX_DECLINED;
+    }
+
+    /*
+     * Only a stricter mode blocks a request again, or its error page could
+     * never be shown. Subrequests have the pool of their main request, and a
+     * block of one of them is none of another.
+     */
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+
+        if (cln->handler != ngx_http_wba_block_cleanup) {
+            continue;
+        }
+
+        block = cln->data;
+
+        if (block->request == r && block->mode >= mode) {
+            return NGX_DECLINED;
+        }
+    }
+
+    cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_wba_block_t));
+    if (cln == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    block = cln->data;
+    block->request = r;
+    block->mode = mode;
+
+    /* No mode is stricter than require, so a response gets this only once. */
+
+    if (mode == NGX_HTTP_WBA_REQUIRE
+        && answer->outcome == NGX_HTTP_WBA_UNVERIFIED
+        && r == r->main)
+    {
+        h = ngx_list_push(&r->headers_out.headers);
+        if (h == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        h->hash = 1;
+        h->next = NULL;
+        ngx_str_set(&h->key, "Accept-Signature");
+        ngx_str_set(&h->value, NGX_HTTP_WBA_CHALLENGE);
+    }
+
+    /* Only now does the block count, so without memory it is tried again. */
+
+    cln->handler = ngx_http_wba_block_cleanup;
+
+    return status;
+}
+
+
+/* It only marks the blocks in the cleanup list. */
+
+static void
+ngx_http_wba_block_cleanup(void *data)
+{
 }
 
 
@@ -338,12 +530,20 @@ ngx_http_wba_unverified(ngx_http_wba_answer_t *answer, char *reason)
 }
 
 
+/* ctx can be NULL */
+
+static ngx_http_wba_answer_t *
+ngx_http_wba_ctx_answer(ngx_http_wba_ctx_t *ctx)
+{
+    return (ctx && ctx->done) ? &ctx->check.answer : &ngx_http_wba_not_checked;
+}
+
+
 /* returns NULL on a site that is off */
 
 static ngx_http_wba_answer_t *
 ngx_http_wba_answer(ngx_http_request_t *r)
 {
-    ngx_http_wba_ctx_t       *ctx;
     ngx_http_wba_loc_conf_t  *wlcf;
 
     wlcf = ngx_http_get_module_loc_conf(r, ngx_http_web_bot_auth_module);
@@ -352,9 +552,7 @@ ngx_http_wba_answer(ngx_http_request_t *r)
         return NULL;
     }
 
-    ctx = ngx_http_wba_find_ctx(r);
-
-    return (ctx && ctx->done) ? &ctx->check.answer : &ngx_http_wba_not_checked;
+    return ngx_http_wba_ctx_answer(ngx_http_wba_find_ctx(r));
 }
 
 
