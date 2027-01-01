@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -492,6 +493,209 @@ http {
 				}
 			}
 		})
+	}
+}
+
+// TestPostAction has sites where nginx sends each request to the app after its
+// response. It repeats that, because the location inherits post_action, and the
+// site that is off shows how often.
+func TestPostAction(t *testing.T) {
+	t.Parallel()
+	app := newApp(t)
+	site := func(name, mode, directives string) string {
+		return `
+    server {
+        %%HTTP%%
+        server_name ` + name + `.example;
+        web_bot_auth ` + mode + `;
+        proxy_set_header Host $host;
+        location / { return 200 "` + secret + `"; }
+        ` + strings.ReplaceAll(directives, "%APP%", "proxy_pass "+app.URL+"/app;") + `
+    }`
+	}
+	s := start(t, "fake", `
+http {
+    log_format challenge escape=none "$sent_http_accept_signature";
+    access_log access.log challenge;
+    default_type text/html;`+
+		site("off", "off", `post_action /strict; location = /strict { %APP% }`)+
+		site("observe", "observe", `post_action /strict; location = /strict { web_bot_auth require; %APP% }`)+
+		site("named", "observe", `post_action @strict; location @strict { web_bot_auth require; rewrite ^ /app break; proxy_pass `+app.URL+`; }`)+
+		site("enforce", "enforce", `post_action /strict; location = /strict { %APP% }`)+
+		site("require", "require", `post_action /strict; location = /strict { %APP% } error_page 403 /denied; location = /denied { return 200 "the error page"; }`)+
+		// Here only a subrequest of the request for post_action is blocked.
+		site("part", "observe", `post_action /part;
+        location = /part { auth_request /strict; %APP% }
+        location = /strict { web_bot_auth require; error_page 403 /strict/page; %APP% }
+        location = /strict/page { web_bot_auth require; %APP% }`)+`
+}`)
+	w := fake(t, s).ready(t)
+	lines := 0
+	// visit returns how often the app was asked. nginx closes the connection only
+	// after the last time.
+	visit := func(host, outcome string) (resp *http.Response, body string, asked int, challenges string) {
+		t.Helper()
+		before := app.got(host + "/app")
+		resp, body = s.visit(w, host, "/", outcome)
+		lines++
+		return resp, body, app.got(host+"/app") - before, s.accessLog(lines)
+	}
+
+	_, _, often, _ := visit("off.example", unsigned)
+	if often < 2 {
+		t.Fatalf("the app of the site that is off got %d requests, so the test is wrong", often)
+	}
+	for _, tt := range []struct {
+		host, outcome string
+		blocked       bool // the request itself, before post_action
+	}{
+		{host: "observe", outcome: unsigned},
+		{host: "observe", outcome: invalid},
+		{host: "named", outcome: unsigned},
+		{host: "enforce", outcome: invalid, blocked: true},
+		{host: "require", outcome: unsigned, blocked: true},
+		{host: "require", outcome: invalid, blocked: true},
+		{host: "part", outcome: unsigned},
+	} {
+		what, host := fmt.Sprintf("%s with the outcome %q", tt.host, tt.outcome), tt.host+".example"
+		resp, body, asked, logged := visit(host, tt.outcome)
+		want := ""
+		if !tt.blocked {
+			wantPage(t, what, resp, body, 200)
+			wantChallenges(t, what, resp, 0)
+		} else {
+			challenges := 0
+			if tt.outcome == unsigned {
+				challenges, want = 1, challenge(t)
+			}
+			wantBlock(t, what, resp, body, 403, challenges)
+			if tt.host == "require" && body != "the error page" {
+				t.Errorf("%s: got %q, want the error page", what, body)
+			}
+		}
+		if asked != 0 {
+			t.Errorf("%s: the app got %d requests, want none", what, asked)
+		}
+		if logged != want {
+			t.Errorf("%s: the access log has the challenges %q, want %q", what, logged, want)
+		}
+	}
+	for _, host := range []string{"observe.example", "named.example", "enforce.example", "require.example"} {
+		resp, body, asked, _ := visit(host, genuine)
+		wantPage(t, "a verified agent at "+host, resp, body, 200)
+		if asked != often {
+			t.Errorf("a verified agent at %s: the app got %d requests, want %d as on the site that is off", host, asked, often)
+		}
+	}
+}
+
+// TestPostActionOfSubrequest has a client that leaves while a subrequest waits for
+// its error page. nginx then runs post_action for that subrequest and not for the
+// main request.
+func TestPostActionOfSubrequest(t *testing.T) {
+	t.Parallel()
+	slow := make(chan string, 1)
+	var asked atomic.Int64
+	app := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			slow <- r.Host
+			<-r.Context().Done()
+			return
+		}
+		asked.Add(1)
+	}))
+	defer app.Close()
+	site := func(name, mode, strict, first string) string {
+		return `
+    server {
+        %%HTTP%%
+        server_name ` + name + `;
+        web_bot_auth ` + mode + `;
+        default_type text/html;
+        proxy_set_header Host $host;
+        error_page 403 /slow;
+        location = / { ssi on; return 200 '<!--# include virtual="/strict" -->'; }
+        location = /strict { ` + strict + ` ` + first + ` }
+        location = /slow { proxy_pass ` + app.URL + `; post_action /strict/app; }
+        location = /strict/app { ` + strict + ` proxy_pass ` + app.URL + `; }
+    }`
+	}
+	s := start(t, "fake", checkConf+
+		site("off.example", "off", "", "return 403;")+
+		site("observe.example", "observe", "web_bot_auth require;", `return 200 "`+secret+`";`)+`
+}`)
+	fake(t, s).ready(t)
+	for i, tt := range []struct {
+		host string
+		want int64
+	}{{"off.example", 1}, {"observe.example", 0}} {
+		asked.Store(0)
+		c := s.ask("GET / HTTP/1.1\r\nHost: " + tt.host + "\r\n")
+		select {
+		case <-slow:
+		case <-time.After(patience):
+			t.Fatalf("%s: the app got no request for the error page within %s", tt.host, patience)
+		}
+		_ = c.conn.Close()
+		// nginx writes the line when all requests have ended.
+		s.accessLog(i + 1)
+		if got := asked.Load(); got != tt.want {
+			t.Errorf("%s: the app got %d requests from post_action, want %d", tt.host, got, tt.want)
+		}
+	}
+}
+
+// TestClientAddressInLog has a front server that names the client in a header. A
+// block must come after nginx has read it, or a tool that bans the addresses of
+// blocked requests would ban the front server.
+func TestClientAddressInLog(t *testing.T) {
+	t.Parallel()
+	pages := map[string]string{
+		"own":    `location / { return 200 "` + secret + `"; }`,
+		"return": `error_page 403 /denied; location / { return 200 "` + secret + `"; } location = /denied { return 200 "denied to $remote_addr"; }`,
+		// The server block would answer before nginx looks for a location.
+		"server": `return 200 "` + secret + `";`,
+	}
+	bodies := map[string]string{"own": refusal403, "return": "denied to 192.0.2.7", "server": refusal403}
+	var sites strings.Builder
+	for name, directives := range pages {
+		for _, mode := range []string{"enforce", "require"} {
+			fmt.Fprintf(&sites, "\n    server { %%%%HTTP%%%% server_name %[1]s.%[2]s.example; web_bot_auth %[2]s; %[3]s }", name, mode, directives)
+		}
+	}
+	s := start(t, "fake", `
+http {
+    log_format address "$host $status $remote_addr";
+    access_log access.log address;
+    default_type text/html;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header X-Forwarded-For;`+sites.String()+`
+}`)
+	w := fake(t, s).ready(t)
+	lines := 0
+	for name, want := range bodies {
+		for mode, outcome := range map[string]string{"enforce": invalid, "require": unsigned} {
+			host := name + "." + mode + ".example"
+			head := "GET / HTTP/1.1\r\nHost: " + host + "\r\nX-Forwarded-For: 192.0.2.7\r\nConnection: close\r\n"
+			challenges := 1
+			if outcome != unsigned {
+				head += "Signature: a\r\n"
+				challenges = 0
+			}
+			c := s.ask(head)
+			if outcome != unsigned {
+				w.judge(w.check().id, outcome)
+			}
+			resp, body := c.only()
+			wantBlock(t, host, resp, body, 403, challenges)
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: got %q, want %q in it", host, body, want)
+			}
+			lines++
+			if got, want := s.accessLog(lines), host+" 403 192.0.2.7"; got != want {
+				t.Errorf("the access log has %q, want %q", got, want)
+			}
+		}
 	}
 }
 

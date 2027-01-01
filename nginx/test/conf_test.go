@@ -700,8 +700,8 @@ func TestAcceptedConfig(t *testing.T) {
 		{name: "the same mode again", conf: siteConf("location / { web_bot_auth observe; location /a { web_bot_auth observe; } }")},
 		{name: "server weaker than http", conf: "http { web_bot_auth require; server { %%HTTP%% server_name a.example; web_bot_auth observe; location / { web_bot_auth enforce; } } }"},
 		{name: "blocks that inherit", conf: siteConf("location / { if ($arg_a) { return 204; } limit_except GET { deny all; } }")},
-		{name: "identity header on an off site", conf: "http { server { %%HTTP%% web_bot_auth_identity_header X_Agent.Name; } }"},
-		{name: "identity header in both levels", conf: "http { web_bot_auth_identity_header A; server { %%HTTP%% web_bot_auth_identity_header B; } }"},
+		{name: "identity header with other marks", conf: siteConf("web_bot_auth_identity_header X_Agent.Name;")},
+		{name: "identity header in both levels", conf: "http { web_bot_auth_identity_header A; server { %%HTTP%% server_name a.example; web_bot_auth observe; web_bot_auth_identity_header B; } }"},
 		{name: "every kind of trusted proxy", conf: siteConf("web_bot_auth_trusted_proxy 10.0.0.1 10.0.0.0/8; web_bot_auth_trusted_proxy ::1 fd00::/8 unix:;")},
 		{name: "every setting", conf: siteConf(everySetting)},
 		{name: "min_ttl equal to max_ttl", conf: siteConf("web_bot_auth_min_ttl 1h; web_bot_auth_max_ttl 60m;")},
@@ -765,6 +765,54 @@ func TestServerNameWarning(t *testing.T) {
 			}
 			if n != want || strings.Count(output, "[warn]") != want {
 				t.Errorf("the output has the warning %d times, want %d and no other:\n%s", n, want, output)
+			}
+		})
+	}
+}
+
+func TestIdentityHeaderWarning(t *testing.T) {
+	t.Parallel()
+	const (
+		warning = `"web_bot_auth_identity_header" has no effect in a server where "web_bot_auth" is off, and the application behind it must not trust this header in `
+		header  = "web_bot_auth_identity_header Web-Bot-Auth-Agent;"
+	)
+	for _, tt := range []struct {
+		name string
+		// The servers are in lines 3 and 6.
+		http, first, second string
+		lines               []int
+	}{
+		{name: "header in http, one server off", http: "web_bot_auth observe; " + header, second: "web_bot_auth off;", lines: []int{6}},
+		{name: "header in http, both servers off", http: "web_bot_auth off; " + header, lines: []int{3, 6}},
+		{name: "header in http, no web_bot_auth", http: header, lines: []int{3, 6}},
+		{name: "header in the server that is off", http: "web_bot_auth observe;", first: "web_bot_auth off; " + header, lines: []int{3}},
+		{name: "header in a server, no web_bot_auth", second: header, lines: []int{6}},
+		{name: "header in both levels", http: header, first: header + " web_bot_auth off;", second: "web_bot_auth require;", lines: []int{3}},
+		{name: "header in http, both servers on", http: "web_bot_auth observe; " + header, second: "web_bot_auth enforce;"},
+		{name: "header only in the server that is on", first: "web_bot_auth observe; " + header, second: "web_bot_auth off;"},
+		{name: "no header, one server off", http: "web_bot_auth observe;", second: "web_bot_auth off;"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			output, ok := configTest(t, "shipped", "http {\n "+tt.http+"\n server {\n%%HTTP%% server_name a.example; "+tt.first+"\n}\n server {\n%%HTTP%% server_name b.example; "+tt.second+"\n}\n}")
+			if !ok {
+				t.Fatalf("nginx -t refuses it:\n%s", output)
+			}
+			var lines []int
+			for line := range strings.Lines(output) {
+				_, place, found := strings.Cut(line, warning)
+				if !found {
+					continue
+				}
+				_, number, _ := strings.Cut(strings.TrimSpace(place), "nginx.conf:")
+				n, err := strconv.Atoi(number)
+				if err != nil {
+					t.Errorf("the warning has no line in %q", line)
+				}
+				lines = append(lines, n)
+			}
+			if !slices.Equal(lines, tt.lines) || strings.Count(output, "[warn]") != len(tt.lines) {
+				t.Errorf("the output has the warning for the lines %d, want %d and no other:\n%s", lines, tt.lines, output)
 			}
 		})
 	}

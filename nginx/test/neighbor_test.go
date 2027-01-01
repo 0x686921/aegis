@@ -3,6 +3,7 @@
 package test
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -49,6 +50,37 @@ func TestVariablesReadBeforeTheCheck(t *testing.T) {
 		if want := "X-Variables: " + tt.want; !slices.Contains(lines, want) {
 			t.Errorf("the app got\n%s\nwant %s in it", strings.Join(lines, "\n"), want)
 		}
+	}
+}
+
+// TestBlockBeforeNeighbor has a path for which the other module answers before
+// nginx looks for a location. That module is loaded last, so its handlers run
+// first in each phase.
+func TestBlockBeforeNeighbor(t *testing.T) {
+	t.Parallel()
+	s := newServer(t, "fake", "http { access_log off;\n"+eachMode("")+"}")
+	s.configure("daemon off;", "load_module "+built+"/neighbor.so; daemon off;")
+	s.run(s.command())
+	w := fake(t, s).ready(t)
+	for _, tt := range []struct {
+		mode, outcome      string
+		status, challenges int
+	}{
+		{mode: "observe", outcome: unsigned, status: 204},
+		{mode: "observe", outcome: invalid, status: 204},
+		{mode: "enforce", outcome: unsigned, status: 204},
+		{mode: "enforce", outcome: invalid, status: 403},
+		{mode: "enforce", outcome: genuine, status: 204},
+		{mode: "require", outcome: unsigned, status: 403, challenges: 1},
+		{mode: "require", outcome: invalid, status: 403},
+		{mode: "require", outcome: genuine, status: 204},
+	} {
+		what := fmt.Sprintf("%s with the outcome %q", tt.mode, tt.outcome)
+		resp, _ := s.visit(w, tt.mode+".example", "/neighbor", tt.outcome)
+		if resp.StatusCode != tt.status {
+			t.Errorf("%s: got status %d, want %d", what, resp.StatusCode, tt.status)
+		}
+		wantChallenges(t, what, resp, tt.challenges)
 	}
 }
 

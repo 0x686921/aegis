@@ -10,6 +10,7 @@
 
 static ngx_int_t ngx_http_wba_neighbor_init(ngx_conf_t *cf);
 static ngx_int_t ngx_http_wba_neighbor_read_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_wba_neighbor_server_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_wba_neighbor_add_handler(ngx_http_request_t *r);
 
 
@@ -86,6 +87,13 @@ ngx_http_wba_neighbor_init(ngx_conf_t *cf)
 
     *h = ngx_http_wba_neighbor_read_handler;
 
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_SERVER_REWRITE_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_wba_neighbor_server_handler;
+
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_PREACCESS_PHASE].handlers);
     if (h == NULL) {
         return NGX_ERROR;
@@ -108,6 +116,23 @@ ngx_http_wba_neighbor_read_handler(ngx_http_request_t *r)
         {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+    }
+
+    return NGX_DECLINED;
+}
+
+
+/* It answers the requests for one path itself. */
+
+static ngx_int_t
+ngx_http_wba_neighbor_server_handler(ngx_http_request_t *r)
+{
+    static ngx_str_t  path = ngx_string("/neighbor");
+
+    if (r->uri.len == path.len
+        && ngx_memcmp(r->uri.data, path.data, path.len) == 0)
+    {
+        return NGX_HTTP_NO_CONTENT;
     }
 
     return NGX_DECLINED;
