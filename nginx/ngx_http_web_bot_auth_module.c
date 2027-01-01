@@ -348,9 +348,10 @@ static ngx_int_t
 ngx_http_wba_block(ngx_http_request_t *r, ngx_http_wba_ctx_t *ctx,
     ngx_uint_t mode)
 {
-    ngx_uint_t              status;
+    ngx_uint_t              status, post_action;
     ngx_table_elt_t        *h;
     ngx_pool_cleanup_t     *cln;
+    ngx_http_request_t     *pr;
     ngx_http_wba_block_t   *block;
     ngx_http_wba_answer_t  *answer;
 
@@ -377,10 +378,18 @@ ngx_http_wba_block(ngx_http_request_t *r, ngx_http_wba_ctx_t *ctx,
     /*
      * Only a stricter mode blocks a request again, or its error page could
      * never be shown. Subrequests have the pool of their main request, and a
-     * block of one of them is none of another.
+     * block of one of them is none of another. For post_action nginx uses a
+     * request again after its end. Nobody sees a page then, so a mode blocks
+     * the request and its subrequests each time.
      */
 
-    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+    post_action = 0;
+
+    for (pr = r; pr; pr = pr->parent) {
+        post_action |= pr->post_action;
+    }
+
+    for (cln = r->pool->cleanup; cln && !post_action; cln = cln->next) {
 
         if (cln->handler != ngx_http_wba_block_cleanup) {
             continue;
@@ -402,11 +411,16 @@ ngx_http_wba_block(ngx_http_request_t *r, ngx_http_wba_ctx_t *ctx,
     block->request = r;
     block->mode = mode;
 
-    /* No mode is stricter than require, so a response gets this only once. */
+    /*
+     * No mode is stricter than require, so a response gets this only once. In
+     * post_action a request can be blocked many times, but its response is
+     * over.
+     */
 
     if (mode == NGX_HTTP_WBA_REQUIRE
         && answer->outcome == NGX_HTTP_WBA_UNVERIFIED
-        && r == r->main)
+        && r == r->main
+        && !post_action)
     {
         h = ngx_list_push(&r->headers_out.headers);
         if (h == NULL) {
