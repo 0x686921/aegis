@@ -201,6 +201,119 @@ ngx_http_wba_last_header(ngx_http_request_t *r, char *name)
 
 
 /*
+ * nginx keeps pointers to headers, such as headers_in.host, so none may move.
+ * Its loops over the list look at the first header of each later part before
+ * they look at nelts, so only the first part may be empty.
+ */
+
+void
+ngx_http_wba_strip(ngx_http_request_t *r, ngx_str_t *name)
+{
+    ngx_uint_t        i, removed;
+    ngx_list_t       *headers;
+    ngx_list_part_t  *part, *last, *next;
+    ngx_table_elt_t  *header;
+
+    headers = &r->headers_in.headers;
+    part = &headers->part;
+    last = NULL;
+    removed = 0;
+
+    while (part) {
+        header = part->elts;
+
+        for (i = 0; i < part->nelts; i++) {
+            if (ngx_http_wba_same_name(&header[i].key, name)) {
+                break;
+            }
+        }
+
+        if (i == part->nelts) {
+            last = part;
+            part = part->next;
+            continue;
+        }
+
+        removed = 1;
+        next = part->next;
+
+        if (i + 1 < part->nelts) {
+
+            /*
+             * The header that goes away has room for the new part, so this
+             * needs no memory and cannot fail.
+             */
+
+            next = (ngx_list_part_t *) &header[i];
+            next->elts = &header[i + 1];
+            next->nelts = part->nelts - i - 1;
+            next->next = part->next;
+        }
+
+        part->nelts = i;
+
+        if (i == 0 && last) {
+            last->next = next;
+
+        } else {
+            part->next = next;
+            last = part;
+        }
+
+        part = next;
+    }
+
+    /* nginx has not made the list when it rejects the request line. */
+
+    if (!removed) {
+        return;
+    }
+
+    headers->last = last;
+
+    /*
+     * ngx_list_push() adds to the last part until it has nalloc headers, and a
+     * shortened part does not have that much room. With an nalloc of 0 it would
+     * make a part without any.
+     */
+
+    if (last->nelts) {
+        headers->nalloc = last->nelts;
+    }
+}
+
+
+ngx_int_t
+ngx_http_wba_set_identity(ngx_http_request_t *r, ngx_str_t *name,
+    ngx_str_t *agent)
+{
+    u_char           *lowcase_key;
+    ngx_table_elt_t  *h;
+
+    lowcase_key = ngx_pnalloc(r->pool, name->len);
+    if (lowcase_key == NULL) {
+        return NGX_ERROR;
+    }
+
+    h = ngx_list_push(&r->headers_in.headers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* By these two nginx finds the header that proxy_set_header replaces. */
+
+    h->hash = ngx_hash_strlow(lowcase_key, name->data, name->len);
+    h->lowcase_key = lowcase_key;
+
+    h->key = *name;
+    h->value = *agent;
+    h->next = NULL;
+
+    return NGX_OK;
+}
+
+
+/*
  * The line that nginx keeps has the target as the client sent it. $request_uri
  * lacks the host of a full URL. In HTTP/2 and HTTP/3 nginx makes this line
  * itself.

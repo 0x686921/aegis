@@ -218,13 +218,38 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* ngx_http_wba_done() runs the phase again when the answer is there. */
+    wscf = ngx_http_get_module_srv_conf(r, ngx_http_web_bot_auth_module);
+
+    /*
+     * ngx_http_wba_done() runs the phase again when the answer is there. Only
+     * then can it be verified.
+     */
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_web_bot_auth_module);
 
     if (ctx) {
-        return ngx_http_wba_block(r, ctx, wlcf->mode);
+        rc = ngx_http_wba_block(r, ctx, wlcf->mode);
+        answer = ngx_http_wba_ctx_answer(ctx);
+
+        if (rc == NGX_DECLINED
+            && answer->outcome == NGX_HTTP_WBA_VERIFIED
+            && wscf->identity_header.len
+            && ngx_http_wba_set_identity(r, &wscf->identity_header,
+                                         &answer->agent)
+               != NGX_OK)
+        {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        return rc;
     }
+
+    /*
+     * This comes before anything that can fail, because an error page can send
+     * the request to the application too.
+     */
+
+    ngx_http_wba_strip(r, &wscf->identity_header);
 
     cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_wba_ctx_t));
     if (cln == NULL) {
@@ -242,7 +267,6 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 
     ngx_http_set_ctx(r, ctx, ngx_http_web_bot_auth_module);
 
-    wscf = ngx_http_get_module_srv_conf(r, ngx_http_web_bot_auth_module);
     answer = &ctx->check.answer;
 
     if (!ngx_http_wba_signed(r)) {
@@ -274,7 +298,9 @@ ngx_http_wba_post_read_handler(ngx_http_request_t *r)
 static ngx_int_t
 ngx_http_wba_server_handler(ngx_http_request_t *r)
 {
+    ngx_http_wba_ctx_t       *ctx;
     ngx_http_wba_loc_conf_t  *wlcf;
+    ngx_http_wba_srv_conf_t  *wscf;
 
     wlcf = ngx_http_get_module_loc_conf(r, ngx_http_web_bot_auth_module);
 
@@ -282,7 +308,16 @@ ngx_http_wba_server_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    return ngx_http_wba_block(r, ngx_http_wba_find_ctx(r), wlcf->mode);
+    ctx = ngx_http_wba_find_ctx(r);
+
+    /* A request that nginx rejected skips POST_READ and has no context. */
+
+    if (ctx == NULL) {
+        wscf = ngx_http_get_module_srv_conf(r, ngx_http_web_bot_auth_module);
+        ngx_http_wba_strip(r, &wscf->identity_header);
+    }
+
+    return ngx_http_wba_block(r, ctx, wlcf->mode);
 }
 
 

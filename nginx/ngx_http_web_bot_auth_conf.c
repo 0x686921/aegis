@@ -30,7 +30,6 @@ static char *ngx_http_wba_invalid(ngx_conf_t *cf, ngx_str_t *value,
 static int64_t ngx_http_wba_parse_time(ngx_str_t *value);
 static int64_t ngx_http_wba_parse_size(ngx_str_t *value);
 static int64_t ngx_http_wba_parse_count(ngx_str_t *value);
-static ngx_uint_t ngx_http_wba_same_name(ngx_str_t *a, ngx_str_t *b);
 static u_char ngx_http_wba_cgi_char(u_char c);
 static ngx_http_wba_setting_t *ngx_http_wba_setting(ngx_command_t *cmd,
     void *conf);
@@ -516,7 +515,7 @@ ngx_http_wba_equal(ngx_str_t *a, ngx_str_t *b)
  * punctuation under one name. cgiName in aegis.go does the same.
  */
 
-static ngx_uint_t
+ngx_uint_t
 ngx_http_wba_same_name(ngx_str_t *a, ngx_str_t *b)
 {
     size_t  i;

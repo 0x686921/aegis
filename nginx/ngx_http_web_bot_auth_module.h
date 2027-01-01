@@ -146,6 +146,9 @@ char *ngx_http_wba_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child);
 ngx_int_t ngx_http_wba_init_sites(ngx_conf_t *cf);
 ngx_uint_t ngx_http_wba_equal(ngx_str_t *a, ngx_str_t *b);
 
+/* whether a CGI application can take one header for the other */
+ngx_uint_t ngx_http_wba_same_name(ngx_str_t *a, ngx_str_t *b);
+
 ngx_int_t ngx_http_wba_program_init(ngx_cycle_t *cycle);
 void ngx_http_wba_program_read_log(ngx_cycle_t *cycle);
 void ngx_http_wba_close(ngx_socket_t *s);
@@ -176,6 +179,18 @@ ngx_uint_t ngx_http_wba_https(ngx_http_request_t *r,
 /* NGX_DECLINED when the message with this head would be over the limit */
 ngx_int_t ngx_http_wba_head(ngx_http_request_t *r, ngx_str_t *head,
     uint32_t *lines);
+
+/*
+ * Removes every spelling of the header from the request. It is safe for a
+ * request that nginx has not read to its end. An empty name fits no header,
+ * because nginx refuses one without a name. Subrequests share the list, so this
+ * must have run before the first of them.
+ */
+void ngx_http_wba_strip(ngx_http_request_t *r, ngx_str_t *name);
+
+/* After NGX_ERROR the request has no such header. */
+ngx_int_t ngx_http_wba_set_identity(ngx_http_request_t *r, ngx_str_t *name,
+    ngx_str_t *agent);
 
 /* the answer for a request that the program did not check */
 void ngx_http_wba_unverified(ngx_http_wba_answer_t *answer, char *reason);
