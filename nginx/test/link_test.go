@@ -300,6 +300,9 @@ func TestHead(t *testing.T) {
 // need. nginx itself keeps each head once.
 func TestHeadIsFreed(t *testing.T) {
 	t.Parallel()
+	if sanitized {
+		t.Skip("AddressSanitizer keeps freed memory for a while, and this test measures memory")
+	}
 	const waiting, size = 100, 180 // the size is in KiB
 	s := newServer(t, "fake", linkConf)
 	s.configure("access_log off;", "access_log off; large_client_header_buffers 4 192k;")

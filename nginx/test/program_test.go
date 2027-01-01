@@ -294,6 +294,24 @@ func TestProgramStarts(t *testing.T) {
 			if shared != nil {
 				t.Errorf("the supervisor keeps descriptors of nginx: %q", shared)
 			}
+
+			// Other processes can connect to a socket that has a path or a name.
+			var sockets []string
+			for _, pid := range append(s.running(), strconv.Itoa(s.cmd.Process.Pid), supervisor, checker) {
+				for _, target := range descriptors(t, pid) {
+					sockets = append(sockets, target)
+				}
+			}
+			unix, err := os.ReadFile("/proc/net/unix")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for line := range strings.Lines(string(unix)) {
+				// The seventh field is the inode, and only such a socket has an eighth.
+				if f := strings.Fields(line); len(f) > 7 && slices.Contains(sockets, "socket:["+f[6]+"]") {
+					t.Errorf("nginx or the program has the socket %s", f[7])
+				}
+			}
 			s.page()
 			s.quit()
 			s.noProgram("after nginx")
@@ -694,7 +712,8 @@ func TestLiveUpgrade(t *testing.T) {
 	t.Parallel()
 	s := newServer(t, "shipped", programConf)
 	// nginx refuses a live upgrade while the process that started it is its parent.
-	s.configure("daemon off;", "daemon on;")
+	// Without env the new nginx does not get the options of the sanitizers.
+	s.configure("daemon off;", "daemon on; env ASAN_OPTIONS;")
 	if out, err := s.command().CombinedOutput(); err != nil {
 		t.Fatalf("nginx did not start: %v\n%s", err, out)
 	}

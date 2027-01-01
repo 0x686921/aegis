@@ -16,17 +16,26 @@ configure() {
 	options=$(nginx -V 2>&1 | sed -n 's/^configure arguments: //p')
 	cd /build/nginx
 	export AEGIS_VERIFIER_PATH=/build/aegis-verifier AEGIS_VERSION=test
-	eval "./configure $options --add-dynamic-module=/src/nginx"
+	eval "./configure $options $sanitizers --add-dynamic-module=/src/nginx --add-dynamic-module=/src/nginx/test/neighbor"
 }
 
-# variant compiles the module in a copy of the configured nginx. nginx/config
-# has set both names, but a definition from the command line wins.
+# compile makes a file in a copy of the configured nginx.
+compile() { # file destination, then arguments for make
+	copy=$(mktemp -d /build/nginx-XXXXXX)
+	cp -r /build/nginx/. "$copy"
+	cd "$copy"
+	file=objs/$1
+	destination=$2
+	shift 2
+	make -f objs/Makefile "$file" "$@"
+	mv "$file" "$destination"
+}
+
+# variant compiles the module. nginx/config has set both names, but a definition
+# from the command line wins.
 variant() { # name program version
-	cp -r /build/nginx "/build/nginx-$1"
-	cd "/build/nginx-$1"
-	make -f objs/Makefile modules \
+	compile ngx_http_web_bot_auth_module.so "/build/$1.so" \
 		CC="cc -DNGX_HTTP_WBA_PROGRAM='\"$2\"' -DNGX_HTTP_WBA_VERSION='\"$3\"'"
-	mv objs/ngx_http_web_bot_auth_module.so "/build/$1.so"
 }
 
 # quiet shows what a function printed only when it fails. The function runs in
@@ -53,6 +62,10 @@ module() {
 	quiet fake variant fake /build/fake test & jobs="$jobs $!"
 	quiet other variant other /build/aegis-verifier other & jobs="$jobs $!"
 	quiet missing variant missing /build/missing test & jobs="$jobs $!"
+	quiet neighbor compile ngx_http_wba_neighbor_module.so /build/neighbor.so & jobs="$jobs $!"
+	if [ -n "$sanitizers" ]; then
+		quiet nginx compile nginx /usr/sbin/nginx -j "$(nproc)" & jobs="$jobs $!"
+	fi
 	all $jobs
 }
 
@@ -63,6 +76,25 @@ programs() {
 		-o /build/ ./cmd/aegis-verifier ./nginx/test
 	go vet -tags nginx ./nginx/...
 }
+
+sanitizers=
+case ${SANITIZE:-} in
+'') ;;
+1)
+	# nginx's own code breaks the two rules that are left out. Without
+	# NGX_DEBUG_PALLOC its pools hide a read or write past an allocation.
+	flags='-fsanitize=address,undefined -fno-sanitize=nonnull-attribute,alignment -fno-sanitize-recover=undefined'
+	sanitizers="--with-cc-opt='$flags -fno-omit-frame-pointer -DNGX_DEBUG_PALLOC=1' --with-ld-opt='$flags'"
+	# nginx does not free everything before it ends, and a module has some names
+	# that nginx has too.
+	export ASAN_OPTIONS=detect_leaks=0:detect_odr_violation=0:detect_stack_use_after_return=1
+	export UBSAN_OPTIONS=print_stacktrace=1
+	;;
+*)
+	echo "$0: SANITIZE is \"$SANITIZE\", it must be 1 or empty" >&2
+	exit 1
+	;;
+esac
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=test \
 	-keyout /build/key.pem -out /build/cert.pem 2> /dev/null

@@ -5,7 +5,9 @@
 #   docker run --rm --cap-add SYS_PTRACE -v "$PWD":/src:ro -v aegis-nginx-cache:/cache aegis-nginx-test
 #
 # Arguments after the image's name go to go test. SYS_PTRACE lets the tests read
-# /proc of processes that run as another user.
+# /proc of processes that run as another user. With -e SANITIZE=1 before the
+# image's name, nginx and the module are built with AddressSanitizer and
+# UndefinedBehaviorSanitizer, and the same tests run.
 
 ARG NGINX_VERSION=1.30.9
 

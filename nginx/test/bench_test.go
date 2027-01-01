@@ -36,6 +36,9 @@ const (
 	patience = 30 * time.Second
 )
 
+// sanitized says whether nginx/test.sh has built nginx with the sanitizers.
+var sanitized = os.Getenv("SANITIZE") == "1"
+
 var ports atomic.Int32
 
 // freePort returns a port that nothing else in the container uses. It is below
