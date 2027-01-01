@@ -67,7 +67,8 @@ func (s *server) processes() (supervisors, checkers []string) {
 			continue
 		}
 		switch string(args) {
-		case "aegis-verifier\x00":
+		// The script of the variant hooked executes the second one.
+		case "aegis-verifier\x00", built + "/aegis-verifier.test\x00":
 			supervisors = append(supervisors, filepath.Base(folder))
 		case "aegis-verifier\x00check\x00":
 			checkers = append(checkers, filepath.Base(folder))
@@ -582,8 +583,12 @@ func TestProgramLog(t *testing.T) {
 	}
 
 	s.quit()
-	if n, err := f.control.Read(make([]byte, 1)); n != 0 || err != io.EOF {
-		t.Errorf("the control socket gave %d bytes and %v after the end of nginx, want its end", n, err)
+	if err := f.control.SetReadDeadline(time.Now().Add(patience)); err != nil {
+		t.Fatal(err)
+	}
+	// Copy returns no error at the end of the socket, after the hellos.
+	if _, err := io.Copy(io.Discard, f.control); err != nil {
+		t.Errorf("the control socket gave %v after the end of nginx, want its end", err)
 	}
 }
 

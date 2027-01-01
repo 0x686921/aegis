@@ -3,6 +3,8 @@
 package test
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -71,8 +74,16 @@ func playProgram() {
 // plays it.
 type fakeProgram struct {
 	log     *os.File // its standard error
-	control *os.File
+	control *net.UnixConn
 	ignored string // the ignored signals at its start, as in /proc/pid/status
+	process *net.UnixConn
+}
+
+// end ends the program. nginx's sockets to it then have no other end.
+func (f *fakeProgram) end() {
+	_ = f.control.Close()
+	_ = f.log.Close()
+	_ = f.process.Close()
 }
 
 // fake returns the program that s has started.
@@ -112,14 +123,200 @@ func fake(t *testing.T, s *server) *fakeProgram {
 	}
 	f := &fakeProgram{
 		log:     os.NewFile(uintptr(fds[0]), "log"),
-		control: os.NewFile(uintptr(fds[1]), "control"),
+		control: packetConn(t, fds[1]),
 		ignored: string(b[:size]),
+		process: conn,
 	}
-	t.Cleanup(func() {
-		_ = f.log.Close()
-		_ = f.control.Close()
-	})
+	t.Cleanup(func() { _ = f.log.Close() })
+	raw, err := f.control.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The kernel then notes when nginx sends each hello.
+	if err := raw.Control(func(fd uintptr) {
+		err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_TIMESTAMPNS, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	return f
+}
+
+// packetConn returns the connection of fd until the test ends. It closes fd.
+func packetConn(t *testing.T, fd int) *net.UnixConn {
+	t.Helper()
+	file := os.NewFile(uintptr(fd), "socket")
+	defer file.Close()
+	conn, err := net.FileConn(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn.(*net.UnixConn)
+}
+
+// The wire format is in cmd/aegis-verifier/message.go.
+const (
+	replyReady   = "\x01"
+	replyRefused = "\x02"
+
+	kindCheck  = 1
+	kindCancel = 2
+	checkSize  = 18
+	cancelSize = 9
+)
+
+// worker is the connection of one of nginx's workers to a fake program.
+type worker struct {
+	t     *testing.T
+	conn  *net.UnixConn
+	hello string
+	said  time.Time // when nginx sent the hello
+	b     []byte    // for the next message
+}
+
+// worker returns the next worker that says hello.
+func (f *fakeProgram) worker(t *testing.T) *worker {
+	t.Helper()
+	w := f.workerWithin(t, patience)
+	if w == nil {
+		t.Fatalf("no worker said hello within %s", patience)
+	}
+	return w
+}
+
+// workerWithin is worker for a hello that may not come. It then returns nil.
+func (f *fakeProgram) workerWithin(t *testing.T, limit time.Duration) *worker {
+	t.Helper()
+	if err := f.control.SetReadDeadline(time.Now().Add(limit)); err != nil {
+		t.Fatal(err)
+	}
+	b, oob := make([]byte, maxHello+1), make([]byte, 100)
+	n, oobn, flags, _, err := f.control.ReadMsgUnix(b, oob)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil
+	}
+	if err != nil || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
+		t.Fatalf("reading a hello gave the flags %#x and %v", flags, err)
+	}
+	messages, err := syscall.ParseSocketControlMessage(oob[:oobn])
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{t: t, hello: string(b[:n]), b: b}
+	for _, m := range messages {
+		switch m.Header.Type {
+		case syscall.SCM_RIGHTS:
+			fds, err := syscall.ParseUnixRights(&m)
+			if err != nil || len(fds) != 1 || w.conn != nil {
+				t.Fatalf("a hello came with the descriptors %v (%v), want one", fds, err)
+			}
+			w.conn = packetConn(t, fds[0])
+		case syscall.SCM_TIMESTAMPNS:
+			w.said = time.Unix(int64(binary.NativeEndian.Uint64(m.Data)), int64(binary.NativeEndian.Uint64(m.Data[8:])))
+		}
+	}
+	if w.conn == nil || w.said.IsZero() {
+		t.Fatalf("a hello came without a descriptor or a time: %+v", messages)
+	}
+	return w
+}
+
+// ready returns the next worker that says hello, after telling it so.
+func (f *fakeProgram) ready(t *testing.T) *worker {
+	t.Helper()
+	w := f.worker(t)
+	w.send(replyReady)
+	return w
+}
+
+// send sends one packet to the worker, also when it is empty.
+func (w *worker) send(packet string) {
+	w.t.Helper()
+	if err := w.conn.SetWriteDeadline(time.Now().Add(patience)); err != nil {
+		w.t.Fatal(err)
+	}
+	if _, _, err := w.conn.WriteMsgUnix([]byte(packet), nil, nil); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// answer sends the answer with these fields for the request id.
+func (w *worker) answer(id uint64, fields ...string) {
+	w.t.Helper()
+	w.send(answerOf(id, fields...))
+}
+
+func answerOf(id uint64, fields ...string) string {
+	return string(binary.NativeEndian.AppendUint64(nil, id)) + strings.Join(fields, "\n")
+}
+
+// verified returns the fields of the answer that a request is from agent.
+func verified(agent string) []string {
+	return []string{"verified", "", agent, "key", "sig1", "0", "0"}
+}
+
+// message is what a worker asks. It is either a check or the cancel of one.
+type message struct {
+	cancel bool
+	id     uint64
+	https  bool
+	site   uint32
+	lines  uint32
+	head   string
+	size   int
+}
+
+// read returns the next message of the worker. The error is io.EOF once nginx has
+// closed the connection.
+func (w *worker) read() (message, error) {
+	if err := w.conn.SetReadDeadline(time.Now().Add(patience)); err != nil {
+		return message{}, err
+	}
+	n, _, flags, _, err := w.conn.ReadMsgUnix(w.b, nil)
+	// nginx had answers that it did not read.
+	if errors.Is(err, syscall.ECONNRESET) {
+		return message{}, io.EOF
+	}
+	if err != nil {
+		return message{}, err
+	}
+	switch b := w.b[:n]; {
+	case flags&syscall.MSG_TRUNC != 0 || n > maxHello:
+		return message{}, errors.New("a message is over the limit")
+	case n == cancelSize && b[0] == kindCancel:
+		return message{cancel: true, id: binary.NativeEndian.Uint64(b[1:]), size: n}, nil
+	case n > checkSize && b[0] == kindCheck && b[9] <= 1:
+		return message{
+			id:    binary.NativeEndian.Uint64(b[1:]),
+			https: b[9] == 1,
+			site:  binary.NativeEndian.Uint32(b[10:]),
+			lines: binary.NativeEndian.Uint32(b[14:]),
+			head:  string(b[checkSize:]),
+			size:  n,
+		}, nil
+	}
+	return message{}, fmt.Errorf("a message breaks the format: %q", w.b[:n])
+}
+
+// check returns the next message, which must be a check.
+func (w *worker) check() message {
+	w.t.Helper()
+	m, err := w.read()
+	if err != nil || m.cancel {
+		w.t.Fatalf("got %+v (%v) from the worker, want a check", m, err)
+	}
+	return m
+}
+
+// ended fails the test when nginx does not close the connection.
+func (w *worker) ended() {
+	w.t.Helper()
+	if m, err := w.read(); err != io.EOF {
+		w.t.Fatalf("got %+v (%v) from the worker, want the end of its connection", m, err)
+	}
 }
 
 // runAsReaper runs the command in the arguments and returns its exit code, or 100
