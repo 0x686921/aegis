@@ -57,6 +57,7 @@ type server struct {
 	allowed []string
 	cmd     *exec.Cmd
 	exited  chan struct{}
+	dialed  atomic.Int32 // how many connections its transports have made
 }
 
 // newServer writes the config of a server to a new folder.
@@ -329,19 +330,13 @@ func address(port int) string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
-// do sends r on a new connection over HTTP/1.1, HTTP/2 or HTTP/3, which proto
-// names as h1, h2 or h3, and returns the response with its body. It connects to
-// the server whatever host r is for. A URL with http goes to %%HTTP%% and one
-// with https to %%HTTPS%%. It does not follow redirects. It ends the test when it
-// gets no response, so only the test's own goroutine may call it.
-func (s *server) do(r *http.Request, proto string) (*http.Response, string) {
+// transport returns a client that connects to a port of the server whatever host
+// a request is for. It speaks HTTP/1.1, HTTP/2 or HTTP/3, which proto names as
+// h1, h2 or h3. It keeps its connections until end is called.
+func (s *server) transport(proto string, port int) (transport http.RoundTripper, end func()) {
 	s.t.Helper()
-	to := address(s.tls)
-	if r.URL.Scheme == "http" {
-		to = address(s.http)
-	}
+	to := address(port)
 	config := &tls.Config{InsecureSkipVerify: true}
-	var transport http.RoundTripper
 	switch proto {
 	case "h1", "h2":
 		var protocols http.Protocols
@@ -352,24 +347,38 @@ func (s *server) do(r *http.Request, proto string) (*http.Response, string) {
 			Protocols:          &protocols,
 			DisableCompression: true,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				s.dialed.Add(1)
 				return new(net.Dialer).DialContext(ctx, network, to)
 			},
 		}
-		defer tcp.CloseIdleConnections()
-		transport = tcp
+		return tcp, tcp.CloseIdleConnections
 	case "h3":
 		udp := &http3.Transport{
 			TLSClientConfig:    config,
 			DisableCompression: true,
 			Dial: func(ctx context.Context, _ string, config *tls.Config, options *quic.Config) (*quic.Conn, error) {
+				s.dialed.Add(1)
 				return quic.DialAddr(ctx, to, config, options)
 			},
 		}
-		defer udp.Close()
-		transport = udp
-	default:
-		s.t.Fatalf("no protocol has the name %q", proto)
+		return udp, func() { _ = udp.Close() }
 	}
+	s.t.Fatalf("no protocol has the name %q", proto)
+	return nil, nil
+}
+
+// do sends r on a new connection, which proto names as for transport, and returns
+// the response with its body. A URL with http goes to %%HTTP%% and one with https
+// to %%HTTPS%%. It does not follow redirects. It ends the test when it gets no
+// response, so only the test's own goroutine may call it.
+func (s *server) do(r *http.Request, proto string) (*http.Response, string) {
+	s.t.Helper()
+	port := s.tls
+	if r.URL.Scheme == "http" {
+		port = s.http
+	}
+	transport, end := s.transport(proto, port)
+	defer end()
 	ctx, cancel := context.WithTimeout(r.Context(), patience)
 	defer cancel()
 	resp, err := transport.RoundTrip(r.WithContext(ctx))

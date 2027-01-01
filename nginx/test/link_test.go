@@ -201,6 +201,17 @@ func TestHead(t *testing.T) {
 	})
 	defer answering.Wait()
 	defer s.quit()
+	// asked returns the check of a request that has its response.
+	asked := func() message {
+		t.Helper()
+		select {
+		case m := <-checks:
+			return m
+		default:
+			t.Fatal("nginx answered a request without a check")
+			return message{}
+		}
+	}
 
 	many := strings.Repeat("X-Many: 1\r\n", 45)
 	for _, tt := range []struct{ name, head, want string }{
@@ -221,26 +232,21 @@ func TestHead(t *testing.T) {
 		},
 		{
 			name: "full URL",
-			head: "GET http://Example.com:8443/a?b HTTP/1.1\r\nHost: other.example\r\nSignature: a\r\n",
-			want: "GET http://Example.com:8443/a?b HTTP/1.1\r\nHost: other.example\r\nSignature: a\r\n",
+			head: "GET http://Example.com:8443/a?b HTTP/1.1\r\nHost: example.COM:8443\r\nSignature: a\r\n",
+			want: "GET http://Example.com:8443/a?b HTTP/1.1\r\nHost: example.COM:8443\r\nSignature: a\r\n",
 		},
 		{
 			name: "HTTP/1.0 with a full URL and without Host",
-			head: "GET http://Example.com:8443/a HTTP/1.0\r\nSignature: a\r\n",
-			want: "GET http://Example.com:8443/a HTTP/1.1\r\nSignature: a\r\nHost: example.com:8443\r\n",
-		},
-		{
-			name: "HTTP/1.0 without a host",
-			head: "GET /a HTTP/1.0\r\nSignature: a\r\n",
-			want: "GET /a HTTP/1.1\r\nSignature: a\r\n",
+			head: "GET http://Example.com.:8443/a HTTP/1.0\r\nSignature: a\r\n",
+			want: "GET http://Example.com.:8443/a HTTP/1.1\r\nSignature: a\r\nHost: Example.com.:8443\r\n",
 		},
 	} {
 		s.raw(tt.head + "Connection: close\r\n\r\n")
-		m := <-checks
+		m := asked()
 		// Connection is the last header that the client sent, before a Host line
 		// from the module.
 		want := tt.want + "Connection: close\r\n\r\n"
-		if host := "Host: example.com:8443\r\n"; strings.HasSuffix(tt.want, host) {
+		if host := "Host: Example.com.:8443\r\n"; strings.HasSuffix(tt.want, host) {
 			want = strings.TrimSuffix(tt.want, host) + "Connection: close\r\n" + host + "\r\n"
 		}
 		if m.head != want {
@@ -252,39 +258,69 @@ func TestHead(t *testing.T) {
 	}
 
 	s.ask(signedHead).want("invalid||")
-	if m := <-checks; m.https {
+	if m := asked(); m.https {
 		t.Error("https = true for a request without TLS")
 	}
 
 	for _, proto := range []string{"h2", "h3"} {
-		r, err := http.NewRequest("PUT", "https://Example.com:8443/a%20b?c=d", nil)
+		for _, host := range []string{"Example.com:8443", "example.com."} {
+			r, err := http.NewRequest("PUT", "https://"+host+"/a%20b?c=d", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Header.Set("Signature", "a")
+			r.Header["X-Two"] = []string{"1", "2"}
+			if _, body := s.do(r, proto); body != "invalid||" {
+				t.Errorf("%s: got %q, want the answer", proto, body)
+			}
+			m := asked()
+			lines := strings.Split(m.head, "\r\n")
+			if lines[0] != "PUT /a%20b?c=d HTTP/1.1" || !strings.HasSuffix(m.head, "\r\n\r\n") || int(m.lines) != len(lines)-3 || !m.https {
+				t.Errorf("%s: the head is %q with %d header lines and https = %t", proto, m.head, m.lines, m.https)
+			}
+			var hosts []string
+			for _, line := range lines {
+				if name, value, _ := strings.Cut(line, ": "); strings.EqualFold(name, "host") {
+					hosts = append(hosts, value)
+				}
+			}
+			if want := []string{host}; !slices.Equal(hosts, want) {
+				t.Errorf("%s: the hosts are %q, want %q", proto, hosts, want)
+			}
+			for _, want := range []string{"signature: a", "x-two: 1", "x-two: 2"} {
+				if !slices.Contains(lines, want) {
+					t.Errorf("%s: the head %q has no line %q", proto, m.head, want)
+				}
+			}
+		}
+	}
+}
+
+// TestHeadIsFreed compares the memory of a worker with what its waiting requests
+// need. nginx itself keeps each head once.
+func TestHeadIsFreed(t *testing.T) {
+	t.Parallel()
+	const waiting, size = 100, 180 // the size is in KiB
+	s := newServer(t, "fake", linkConf)
+	s.configure("access_log off;", "access_log off; large_client_header_buffers 4 192k;")
+	s.run(s.command())
+	w := fake(t, s).ready(t)
+	memory := func() int {
+		kib, _, _ := strings.Cut(status(t, s.running()[0], "VmRSS"), " ")
+		n, err := strconv.Atoi(kib)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Header.Set("Signature", "a")
-		r.Header["X-Two"] = []string{"1", "2"}
-		if _, body := s.do(r, proto); body != "invalid||" {
-			t.Errorf("%s: got %q, want the answer", proto, body)
-		}
-		m := <-checks
-		lines := strings.Split(m.head, "\r\n")
-		if lines[0] != "PUT /a%20b?c=d HTTP/1.1" || !strings.HasSuffix(m.head, "\r\n\r\n") || int(m.lines) != len(lines)-3 || !m.https {
-			t.Errorf("%s: the head is %q with %d header lines and https = %t", proto, m.head, m.lines, m.https)
-		}
-		var hosts []string
-		for _, line := range lines {
-			if strings.HasPrefix(strings.ToLower(line), "host: ") {
-				hosts = append(hosts, strings.ToLower(line))
-			}
-		}
-		if want := []string{"host: example.com:8443"}; !slices.Equal(hosts, want) {
-			t.Errorf("%s: the hosts are %q, want %q", proto, hosts, want)
-		}
-		for _, want := range []string{"signature: a", "x-two: 1", "x-two: 2"} {
-			if !slices.Contains(lines, want) {
-				t.Errorf("%s: the head %q has no line %q", proto, m.head, want)
-			}
-		}
+		return n
+	}
+	before := memory()
+	head := signedHead + "X-Long: " + strings.Repeat("a", size<<10) + "\r\n"
+	for range waiting {
+		s.ask(head)
+		w.check()
+	}
+	if used := memory() - before; used > waiting*size*3/2 {
+		t.Errorf("%d waiting requests of %d KiB use %d KiB, want each in memory once", waiting, size, used)
 	}
 }
 
@@ -1112,9 +1148,28 @@ func TestClientLeaves(t *testing.T) {
 		log, _ = os.ReadFile(filepath.Join(s.dir, "access.log"))
 		return len(log) > 0
 	})
-	if want := "499 unverified verifier_unavailable\n"; string(log) != want {
+	if want := "499 unverified not_checked\n"; string(log) != want {
 		t.Errorf("the access log has %q, want %q", log, want)
 	}
+}
+
+// TestClientLeavesBeforeReady has the processors for itself, because all of it
+// must happen within the second for which a request waits for ready.
+func TestClientLeavesBeforeReady(t *testing.T) {
+	s := start(t, "fake", linkConf)
+	w := fake(t, s).worker(t)
+	leaves := s.ask(signedHead + "X-Number: 1\r\n")
+	stays := s.ask(signedHead + "X-Number: 2\r\n")
+	s.wait("both requests", func() bool { return s.writing() == 2 })
+	_ = leaves.conn.Close()
+	s.wait("the end of one request", func() bool { return s.writing() == 1 })
+	w.send(replyReady)
+	m := w.check()
+	if n := numberOf(t, m); n != 2 {
+		t.Errorf("nginx asked about request %d, want only the one whose client stayed", n)
+	}
+	w.answer(m.id, verified("https://a.example")...)
+	stays.want("verified||https://a.example")
 }
 
 // TestAnswerAfterPostAction gets the answer for a request that nginx has sent to

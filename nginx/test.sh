@@ -66,6 +66,8 @@ programs() {
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=test \
 	-keyout /build/key.pem -out /build/cert.pem 2> /dev/null
+# Some tests run nginx as an ordinary user, who has to read the key.
+chmod 644 /build/key.pem
 # A second group for the user of the workers, which the program has to get too.
 echo 'aegis-test:x:4242:nginx' >> /etc/group
 script /build/hooked AEGIS_VERIFIER_TEST_RUN_AS /build/aegis-verifier.test
