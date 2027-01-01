@@ -698,6 +698,16 @@ ngx_http_wba_init_sites(ngx_conf_t *cf)
         wscf = cscfp[s]->ctx->srv_conf[ngx_http_web_bot_auth_module.ctx_index];
 
         if (wlcf->mode == NGX_HTTP_WBA_OFF) {
+
+            if (wscf->identity_header.len) {
+                ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                              "\"web_bot_auth_identity_header\" has no effect "
+                              "in a server where \"web_bot_auth\" is off, and "
+                              "the application behind it must not trust this "
+                              "header in %s:%ui",
+                              cscfp[s]->file_name, cscfp[s]->line);
+            }
+
             continue;
         }
 
