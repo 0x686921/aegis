@@ -10,6 +10,9 @@
 /* maxMessage in cmd/aegis-verifier/message.go */
 #define NGX_HTTP_WBA_MAX_MESSAGE  (200 * 1024)
 
+/* what a check has in front of the request head */
+#define NGX_HTTP_WBA_CHECK_SIZE   18
+
 /* The program's own defaults in milliseconds. A test compares them. */
 #define NGX_HTTP_WBA_DEFAULT_FETCH_TIMEOUT  5000
 #define NGX_HTTP_WBA_DEFAULT_MIN_TTL        60000
@@ -22,6 +25,18 @@ enum {
     NGX_HTTP_WBA_OBSERVE,
     NGX_HTTP_WBA_ENFORCE,
     NGX_HTTP_WBA_REQUIRE
+};
+
+
+/*
+ * The indexes of ngx_http_wba_outcomes. Memory that is set to zeros must never
+ * say verified.
+ */
+enum {
+    NGX_HTTP_WBA_UNVERIFIED = 0,
+    NGX_HTTP_WBA_INVALID,
+    NGX_HTTP_WBA_VERIFIED,
+    NGX_HTTP_WBA_OUTCOMES
 };
 
 
@@ -78,19 +93,80 @@ typedef struct {
 } ngx_http_wba_loc_conf_t;
 
 
+typedef struct {
+    ngx_uint_t               outcome;
+    ngx_str_t                reason;           /* empty when verified */
+
+    /* empty when not verified */
+    ngx_str_t                agent;
+    ngx_str_t                keyid;
+    ngx_str_t                label;
+
+    /* the status of a block, 0 lets the request through */
+    ngx_uint_t               enforce;
+    ngx_uint_t               require;
+} ngx_http_wba_answer_t;
+
+
+typedef struct ngx_http_wba_message_s  ngx_http_wba_message_t;
+typedef struct ngx_http_wba_check_s    ngx_http_wba_check_t;
+
+/*
+ * One question to the program about a request. The caller sets it to zeros, and
+ * then pool, done and data. It must call ngx_http_wba_link_cancel() before the
+ * memory of the check goes away.
+ */
+
+struct ngx_http_wba_check_s {
+    ngx_rbtree_node_t        node;
+    uint64_t                 id;               /* 0 when nothing waits */
+    ngx_http_wba_message_t  *message;          /* NULL once it is sent */
+    ngx_pool_t              *pool;             /* for the answer's text */
+    ngx_event_t              timer;
+    ngx_http_wba_answer_t    answer;
+    void                   (*done)(ngx_http_wba_check_t *check);
+    void                    *data;
+};
+
+
 void *ngx_http_wba_create_main_conf(ngx_conf_t *cf);
 void *ngx_http_wba_create_srv_conf(ngx_conf_t *cf);
 char *ngx_http_wba_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child);
 void *ngx_http_wba_create_loc_conf(ngx_conf_t *cf);
 char *ngx_http_wba_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child);
 ngx_int_t ngx_http_wba_init_sites(ngx_conf_t *cf);
+ngx_uint_t ngx_http_wba_equal(ngx_str_t *a, ngx_str_t *b);
 
 ngx_int_t ngx_http_wba_program_init(ngx_cycle_t *cycle);
 void ngx_http_wba_program_read_log(ngx_cycle_t *cycle);
+void ngx_http_wba_close(ngx_socket_t *s);
+
+ngx_int_t ngx_http_wba_link_init(ngx_cycle_t *cycle);
+
+/*
+ * The head and the number of its lines come from ngx_http_wba_head(). After
+ * NGX_AGAIN the check waits, and done is called later, never before this
+ * returns. After NGX_DECLINED it does not wait. The answer is always set, and
+ * it is unverified until another one comes.
+ */
+ngx_int_t ngx_http_wba_link_ask(ngx_http_wba_check_t *check,
+    ngx_http_wba_srv_conf_t *wscf, ngx_uint_t https, uint32_t lines,
+    ngx_str_t *head);
+
+/* It is safe to call always, and done is not called after it. */
+void ngx_http_wba_link_cancel(ngx_http_wba_check_t *check);
+
+/* NGX_DECLINED when the message with this head would be over the limit */
+ngx_int_t ngx_http_wba_head(ngx_http_request_t *r, ngx_str_t *head,
+    uint32_t *lines);
+
+/* the answer for a request that the program did not check */
+void ngx_http_wba_unverified(ngx_http_wba_answer_t *answer, char *reason);
 
 
 extern ngx_module_t   ngx_http_web_bot_auth_module;
 extern ngx_command_t  ngx_http_wba_commands[];
+extern ngx_str_t      ngx_http_wba_outcomes[];
 
 /*
  * nginx's end of the control socket. It is NGX_INVALID_FILE while no cycle uses

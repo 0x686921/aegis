@@ -9,7 +9,9 @@ ngx_module_type=HTTP
 ngx_module_name=ngx_http_web_bot_auth_module
 ngx_module_srcs="$ngx_addon_dir/ngx_http_web_bot_auth_module.c \
                  $ngx_addon_dir/ngx_http_web_bot_auth_conf.c \
-                 $ngx_addon_dir/ngx_http_web_bot_auth_program.c"
+                 $ngx_addon_dir/ngx_http_web_bot_auth_program.c \
+                 $ngx_addon_dir/ngx_http_web_bot_auth_link.c \
+                 $ngx_addon_dir/ngx_http_web_bot_auth_request.c"
 ngx_module_deps="$ngx_addon_dir/ngx_http_web_bot_auth_module.h"
 
 . auto/module

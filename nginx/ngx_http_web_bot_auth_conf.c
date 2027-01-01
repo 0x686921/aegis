@@ -30,7 +30,6 @@ static char *ngx_http_wba_invalid(ngx_conf_t *cf, ngx_str_t *value,
 static int64_t ngx_http_wba_parse_time(ngx_str_t *value);
 static int64_t ngx_http_wba_parse_size(ngx_str_t *value);
 static int64_t ngx_http_wba_parse_count(ngx_str_t *value);
-static ngx_uint_t ngx_http_wba_equal(ngx_str_t *a, ngx_str_t *b);
 static ngx_uint_t ngx_http_wba_same_name(ngx_str_t *a, ngx_str_t *b);
 static u_char ngx_http_wba_cgi_char(u_char c);
 static ngx_http_wba_setting_t *ngx_http_wba_setting(ngx_command_t *cmd,
@@ -505,7 +504,7 @@ ngx_http_wba_parse_count(ngx_str_t *value)
 }
 
 
-static ngx_uint_t
+ngx_uint_t
 ngx_http_wba_equal(ngx_str_t *a, ngx_str_t *b)
 {
     return a->len == b->len && ngx_memcmp(a->data, b->data, a->len) == 0;

@@ -21,7 +21,6 @@ static void ngx_http_wba_program_start(ngx_cycle_t *cycle,
 static void ngx_http_wba_program_exec(ngx_core_conf_t *ccf, gid_t *groups,
     int ngroups, int control, int log);
 static ngx_int_t ngx_http_wba_close_from(int first);
-static void ngx_http_wba_close(ngx_socket_t *s);
 static void ngx_http_wba_program_log_handler(ngx_event_t *ev);
 static void ngx_http_wba_program_log(u_char *p, u_char *last);
 
@@ -389,7 +388,7 @@ ngx_http_wba_close_from(int first)
 }
 
 
-static void
+void
 ngx_http_wba_close(ngx_socket_t *s)
 {
     if (*s == NGX_INVALID_FILE) {
