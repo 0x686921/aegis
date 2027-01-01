@@ -138,7 +138,8 @@ func wantPage(t *testing.T, what string, resp *http.Response, body string, statu
 func TestStatus(t *testing.T) {
 	t.Parallel()
 	s := start(t, "fake", "http { access_log off;\n"+eachMode(`location / { return 200 "`+secret+`"; }`)+"}")
-	w := fake(t, s).ready(t)
+	f := fake(t, s)
+	w := f.ready(t)
 
 	compare := func(what, mode string, err error, resp *http.Response, body string) {
 		t.Helper()
@@ -192,7 +193,14 @@ func TestStatus(t *testing.T) {
 		}
 	}
 	resp, body := s.visit(w, "require.example", "/", genuine)
-	compare("the last request", "require", nil, resp, body)
+	compare("the last request with an answer", "require", nil, resp, body)
+
+	f.end()
+	_ = w.conn.Close()
+	for _, mode := range modes[1:] {
+		resp, body := s.ask("GET / HTTP/1.1\r\nHost: " + mode + ".example\r\nSignature: a\r\nConnection: close\r\n").only()
+		compare(mode+" without the program", mode, unverified, resp, body)
+	}
 }
 
 // appLog is an app that remembers which paths it got for which host.

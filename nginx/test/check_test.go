@@ -494,6 +494,31 @@ func TestScheme(t *testing.T) {
 	}
 }
 
+// TestTrustedProxyInHTTP tells the schemes apart as TestScheme does.
+func TestTrustedProxyInHTTP(t *testing.T) {
+	t.Parallel()
+	s := start(t, "shipped", checkConf+`
+    web_bot_auth_trusted_proxy 127.0.0.1;
+    server { %%HTTP%% server_name inherits.example;`+answering+`}
+    server { %%HTTP%% server_name own.example; web_bot_auth_trusted_proxy 192.0.2.1;`+answering+`}
+}`)
+	a := agent(t)
+	get := func(host string) string {
+		r := request(t, "GET", "http://"+host+"/", nil)
+		r.Header.Set("X-Forwarded-Proto", "https")
+		sign(r, a)
+		_, body := s.do(r, "h1")
+		return body
+	}
+	s.wait("the program", func() bool { return get("own.example") != stuck })
+	if got := get("inherits.example"); got != noDiscovery {
+		t.Errorf("without a list of its own: got %q, want %q", got, noDiscovery)
+	}
+	if got := get("own.example"); got != insecure {
+		t.Errorf("with a list of its own: got %q, want %q", got, insecure)
+	}
+}
+
 func TestOwnAnswer(t *testing.T) {
 	t.Parallel()
 	for _, proto := range []string{"h2", "h3"} {

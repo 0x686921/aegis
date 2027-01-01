@@ -472,6 +472,9 @@ func TestIdentityHeaderAfterRejection(t *testing.T) {
 					for _, proto := range []string{"h2", "h3"} {
 						s.stream(proto, ":method", "GET", ":scheme", "https", ":path", "/", ":authority", "example.com", "web-bot-auth-agent", "client", "host", "other.example")
 						check("two hosts over "+proto, false)
+						// nginx stops at this header, before it has read the last one.
+						s.stream(proto, ":method", "GET", ":scheme", "https", ":path", "/", ":authority", "example.com", "web-bot-auth-agent", "client", "X-Upper", "a", "x-last", "b")
+						check("a name in upper case over "+proto, false)
 					}
 				})
 			}
