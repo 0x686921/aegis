@@ -72,6 +72,7 @@ func (c *checker) run(control *net.UnixConn) error {
 		}
 		files := descriptors(oob[:oobn])
 		if err := c.accept(b[:n], flags, files); err != nil {
+			refuse(err, flags, files)
 			// The error can span lines and quote the hello.
 			c.log.Printf("refused a worker: %q", err)
 		}
@@ -110,15 +111,11 @@ func (c *checker) accept(b []byte, flags int, files []*os.File) error {
 	if err != nil {
 		return err
 	}
-	conn, err := net.FileConn(files[0])
+	conn, err := workerConn(files[0])
 	if err != nil {
-		return err
+		return connError{err}
 	}
-	if conn.LocalAddr().Network() != "unixpacket" {
-		_ = conn.Close()
-		return errors.New("the descriptor is not a packet socket")
-	}
-	w := &worker{log: c.log, conn: conn.(*net.UnixConn), waiting: make(map[uint64]*context.CancelFunc)}
+	w := &worker{log: c.log, conn: conn, waiting: make(map[uint64]*context.CancelFunc)}
 	w.returned.L = &w.mu
 	for i, s := range sites {
 		if err := c.addSite(w, s); err != nil {
@@ -129,6 +126,47 @@ func (c *checker) accept(b []byte, flags int, files []*os.File) error {
 	}
 	go w.serve()
 	return nil
+}
+
+// connError is why accept has no connection for a hello. The cause can pass, so
+// the same hello could be accepted later.
+type connError struct{ error }
+
+// refuse sends the reply to a hello that came with flags and files and that
+// accept refused with err. The caller closes files.
+func refuse(err error, flags int, files []*os.File) {
+	// The worker takes the reply as final.
+	if errors.As(err, new(connError)) {
+		return
+	}
+	// With MSG_CTRUNC the hello came with more descriptors than files has.
+	if flags&syscall.MSG_CTRUNC != 0 || len(files) != 1 {
+		return
+	}
+	conn, err := workerConn(files[0])
+	if err != nil {
+		return
+	}
+	// The write waits while the socket is full, so it must not hold up the next
+	// hello.
+	go func() {
+		_, _ = conn.Write([]byte{replyRefused})
+		_ = conn.Close()
+	}()
+}
+
+// workerConn returns the connection of f, which must be a packet socket. The
+// caller closes f.
+func workerConn(f *os.File) (*net.UnixConn, error) {
+	conn, err := net.FileConn(f)
+	if err != nil {
+		return nil, err
+	}
+	if conn.LocalAddr().Network() != "unixpacket" {
+		_ = conn.Close()
+		return nil, errors.New("the descriptor is not a packet socket")
+	}
+	return conn.(*net.UnixConn), nil
 }
 
 // isCutOff reports whether a message with flags was larger than the buffer or
@@ -220,11 +258,15 @@ type worker struct {
 	returned  sync.Cond // of mu, when one of these has returned
 }
 
-// serve answers the worker's requests until its connection ends.
+// serve tells the worker that it is ready and answers its requests until the
+// connection ends.
 func (w *worker) serve() {
 	ctx, cancel := context.WithCancel(context.Background())
-	if err := w.read(ctx); err != nil {
-		w.log.Printf("closed the connection of a worker: %v", err)
+	// The write fails when the worker is gone or has shut down its reading end.
+	if _, err := w.conn.Write([]byte{replyReady}); err == nil {
+		if err := w.read(ctx); err != nil {
+			w.log.Printf("closed the connection of a worker: %v", err)
+		}
 	}
 	// The connection closes before the checks are cancelled, so that the worker
 	// gets no answer from a cancelled check. This also ends the answers that

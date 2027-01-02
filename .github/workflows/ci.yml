@@ -20,6 +20,15 @@ jobs:
       - run: go run github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7 build --with github.com/0x686921/aegis=.
       - run: for f in examples/*.caddyfile; do ./caddy validate --config "$f"; done
 
+  nginx:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t aegis-nginx-test nginx
+      - run: docker run --rm --cap-add SYS_PTRACE -v "$PWD":/src:ro -v aegis-nginx-cache:/cache aegis-nginx-test
+
   release:
     needs: test
     if: github.event_name == 'push'

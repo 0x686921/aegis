@@ -51,7 +51,9 @@ func startBuilt(t *testing.T, path string) (p *testProgram, w testWorker, socket
 	}
 	p.hello(t, `{"version":"test","sites":[{}]}`, far)
 	_ = far.Close()
-	return p, testWorker{conn}, socket
+	w = testWorker{conn}
+	w.wantReply(t, 1)
+	return p, w, socket
 }
 
 // signedFor returns a request that key has signed for the agent at origin.
